@@ -75,7 +75,7 @@ def _point_hooks_dir(monkeypatch, home: Path) -> None:
 #     nowhere, so user_hook_files does not exist / returns nothing.
 def test_a_user_prompt_submit_user_file_hook_fires(tmp_path, monkeypatch):
     _passthrough_sandbox(monkeypatch)
-    monkeypatch.setattr(hooks_mod, "_script_hooks_capability_denied", lambda sk="": None)
+    monkeypatch.setattr(hooks_mod, "_script_hooks_capability_denied", lambda *_a, **_k: None)
     home = tmp_path / "home"
     marker = tmp_path / "prompt.marker"
     _write_user_hook(
@@ -159,7 +159,7 @@ def test_c_unknown_action_or_trigger_is_skipped(tmp_path, monkeypatch):
 # (d) a PreToolUse user-file hook that exits 2 blocks the tool.
 def test_d_pre_tool_use_exit_2_blocks(tmp_path, monkeypatch):
     _passthrough_sandbox(monkeypatch)
-    monkeypatch.setattr(hooks_mod, "_script_hooks_capability_denied", lambda sk="": None)
+    monkeypatch.setattr(hooks_mod, "_script_hooks_capability_denied", lambda *_a, **_k: None)
     home = tmp_path / "home"
     script = tmp_path / "deny.py"
     script.write_text("import sys\nsys.exit(2)\n", encoding="utf-8")
@@ -357,7 +357,7 @@ def test_h_subagent_turn_fires_user_file_pre_tool_hook_and_exit_2_blocks(tmp_pat
     from kiro_crew.agent_sdk import spec_hooks
 
     _passthrough_sandbox(monkeypatch)
-    monkeypatch.setattr(hooks_mod, "_script_hooks_capability_denied", lambda sk="": None)
+    monkeypatch.setattr(hooks_mod, "_script_hooks_capability_denied", lambda *_a, **_k: None)
     home = tmp_path / "home"
     script = tmp_path / "deny.py"
     script.write_text("import sys\nsys.exit(2)\n", encoding="utf-8")

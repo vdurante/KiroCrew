@@ -2311,6 +2311,34 @@ chats. `capabilities.memory_writes` at `POST` and `PATCH /api/lessons` and at
 degrading like the tool's own ask; a person's own write (the Memory page's or the CLI's
 `dashboard:ui` key) is not asked.
 
+`capabilities.script_hooks` (the gate and its `events`, `hooks` and `commands` lists) is asked for
+the agent the hook belongs to, not the session's. `hook_event_governance.hook_agent` reads it from
+an agent spec's own hook (`spec_origin` `user` or `project`, id `spec:<agent>:<Event>:<n>`), so a
+sub-agent's hook names the sub-agent on its parent's key too. A Hooks-page hook, a hook file's hook,
+and a `hooks.json` entry copying that id shape belong to no agent and are judged by the surface
+profile alone. `deciding_agents(agent, spec_origin, command)` names the profiles a check asks, and
+any refusal refuses (RFC `rfc-task-profile-script-hooks`, option C). A `task` profile that does not
+name the row says nothing: the surface, or the deny-all an unattended surface resolves without one,
+decides. One that names it answers in place of the surface only for a `user`-origin spec's hook when
+three things hold: the seal (`user_specs_sealed`: not Windows, `agent.sandbox` not `off` after the
+`sandbox.min_level` clamp, a backend; an error reads as unsealed), since
+`spec_hooks._user_dir_origin` reads only the folder and its links; a word-for-word entry in the
+row's allow-mode `commands` list (`_pins_command`), since nothing records who wrote the spec's text;
+and a command that runs only owner-placed code (`_runs_fixed_code`: a builtin with plain words, or a
+program in a sealed hooks folder, `sandbox_seals._default_kiro_hooks_dirs`, given only flags and
+paths inside one), since a hook runs in its workspace and `/usr/bin/make` or `./hook.sh` reads it. A
+skills-only hook has no command and never widens. Every other hook is asked with no agent and then
+under the `task` profile alone, so it can only be narrowed. The policy ceiling and the LTS lock
+bound every answer. `run_script_hook`, the skills-only path in `ScriptHookStore.fire`, KAS's
+`executeHook` gates and the sub-agent hook projection (`kas_target_hooks._policy_permitted`) all ask
+with the same agent, origin and command. The projection asks a task-profile-decided hook's event
+too; a surface-decided entry covers a task-profile-decided one, or the reverse, only when each
+passes its own event check (`kas_target_hooks._covers`). One hook decision reads one profile
+snapshot across its checks and worker hops (`HookDecision`, `governance_profiles.profile_pin`); a
+store unloaded at its first read stays unloaded, which denies. The heartbeat pre-check and the
+host-wide kiro-cli hook materialization ask with no agent: their hooks belong to none. The audit
+rows of these checks name the agent.
+
 **`identity_proven` is true for ANY non-empty session key**, so an unattended
 surface that *does* carry a key — `cron:<job>`, `subagent:<id>`, `taskrunner` —
 resolves to `None` (policy-ceiling-only), **not** `deny_all_profile`; only `_bg`

@@ -105,8 +105,12 @@ decision. The options:
 - It keeps the tool-call rule for hooks the owner wrote: a `user`-origin spec lives
   under the owner's own agents folder, and the `task` profile lives in `profiles/`,
   which agents and their code cannot write (the governance trust root in
-  `src/kiro_crew/docs/blocked-commands.md`). Widening there needs two files only the owner
-  controls.
+  `src/kiro_crew/docs/blocked-commands.md`). Nothing records who wrote a spec's
+  current text, though, and an agent can rewrite one on a host where Kiro Crew's
+  sandbox does not seal the agents folder. So the `task` row widens a hook only when
+  its allow-mode `commands` list names that hook's command word for word, the command
+  runs only code agents cannot write (a builtin, or a program in the sealed hooks folder), and only
+  on a sealed host: the owner names in `profiles/` exactly what may run.
 - It applies the messaging rule to hooks a repository supplied. A `project` spec's
   hooks load only when the checkout is trusted to run commands
   (`session_mcp.trusted_project_agent_spec`), but a trusted checkout that ships a
@@ -120,15 +124,18 @@ decision. The options:
 
 1. **Phase 1, #54399, blocked on open question 1.** Ship the names-the-row rule
    and the replace behaviour, adjusted to the chosen option. Under C,
-   `deciding_agent` also takes the hook's `spec_origin`; for `project`, the check
-   asks twice (no agent, then the agent's `task` profile alone) and refuses when
-   either refuses.
+   `deciding_agents` also takes the hook's `spec_origin` and command; a `user` hook
+   is asked of the `task` profile alone only when that row's `commands` list names
+   its command and the host is sealed. Every other hook is asked twice (no agent,
+   then the agent's `task` profile alone) and refused when either refuses.
    Exit criteria: with a `cron` surface that disables hooks and a `task` profile
-   that enables them, a `user` spec hook runs and a `project` spec hook is refused;
+   that enables them and names the hook's command, a `user` spec hook runs and a
+   `project` spec hook is refused; a row that names no command widens nothing;
    with a `task` profile that omits the row, both follow the surface; a policy that
    disables hooks refuses both; an LTS build with no policy row refuses both;
    a `project` spec that takes the name of an agent whose `task` profile widens
-   hooks has its hooks refused.
+   hooks has its hooks refused
+   (`test/test_governance_hook_agent_profile.py::test_a_user_spec_hook_runs_and_a_project_spec_hook_of_the_same_agent_does_not`).
 2. **Phase 2 (optional).** A startup or audit warning for a `task` profile whose
    `script_hooks` row widens past its surface, so an owner sees the effect.
    Exit criteria: one warning per such profile per load, naming the profile and
