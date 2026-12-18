@@ -232,7 +232,8 @@ async def _gateway(
                 "Could not restore the launchd live-gateway launcher: %s", exc
             )
 
-    if not config_path().exists():
+    # A dangling link is a config.json that cannot be read, not a fresh install.
+    if not config_path().exists() and not config_path().is_symlink():
         cfg = KiroCrewConfig()
         # Boot has installed the context, so an edition's default STT provider is
         # known here; seeding the field default would persist ``local`` as a choice.

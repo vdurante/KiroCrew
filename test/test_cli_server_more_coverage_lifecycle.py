@@ -23,6 +23,7 @@ from cli_server_more_coverage_helpers import (  # noqa: F401 -- the fixture is r
     sel_rec_fixture,
 )
 
+from conftest import requires_symlinks
 from kiro_crew import cli_server, platform_compat, platform_compat_kill
 from kiro_crew.gateway_lock import LockHolder, LockProbeError
 from kiro_crew.hooks import FileTooLargeError
@@ -1050,6 +1051,15 @@ class TestGateway:
         asyncio.run(cli_server._gateway())
         assert cfg_cls.saved == 1
         assert "Created default config" in capsys.readouterr().out
+
+    @requires_symlinks
+    def test_a_dangling_config_link_is_not_seeded(self, gw, monkeypatch, tmp_path) -> None:
+        _captured, cfg_cls = gw
+        link = tmp_path / "linked.json"
+        link.symlink_to(tmp_path / "missing-target.json")
+        monkeypatch.setattr(cli_server, "config_path", lambda: link)
+        asyncio.run(cli_server._gateway())
+        assert cfg_cls.saved == 0
 
     def test_missing_dist_warns_but_still_starts(self, gw, monkeypatch, caplog) -> None:
         captured, _ = gw
