@@ -1371,6 +1371,32 @@ describe('panelBridge edit-and-resend and file URLs', () => {
     expect(await bridge.editResend('t', '1')).toEqual({ ok: false })
   })
 
+  it('reports a rotated-chat refusal so the caller shows it instead of sending', async () => {
+    route(
+      '/edit-resend',
+      { ok: false, status: 409, body: { error: 'fork the chat to edit it', code: 'rewind_rotated_chat' } },
+      'POST',
+    )
+    const bridge = await loadBridge()
+    expect(await bridge.editResend('t', '1')).toEqual({
+      ok: false,
+      refused: true,
+      code: 'rewind_rotated_chat',
+      message: 'fork the chat to edit it',
+    })
+  })
+
+  it('reports a busy slot as a refusal, so the edit is not sent as a new prompt', async () => {
+    route('/edit-resend', { ok: false, status: 409, body: { error: 'slot is running', code: 'slot_running' } }, 'POST')
+    const bridge = await loadBridge()
+    expect(await bridge.editResend('t', '1')).toEqual({
+      ok: false,
+      refused: true,
+      code: 'slot_running',
+      message: 'slot is running',
+    })
+  })
+
   it('serves a local image through the guarded core route', async () => {
     const bridge = await loadBridge()
     expect(bridge.localFileUrl('/u/my shot.png')).toBe('/api/file-raw?path=%2Fu%2Fmy%20shot.png')

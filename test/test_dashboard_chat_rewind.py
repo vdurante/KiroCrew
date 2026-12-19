@@ -338,6 +338,7 @@ class TestRewindSlot:
             expected_disk_older_count,
             expected_slot_name,
             takeover_basis=None,
+            expected_rotation_generation=None,
         ):
             # Emulate the real save's post-write bookkeeping on the live slot.
             assert expected_slot_name == "src", "the write must carry the slot's map key"
@@ -399,6 +400,7 @@ class TestRewindSlot:
             expected_disk_older_count,
             expected_slot_name,
             takeover_basis=None,
+            expected_rotation_generation=None,
         ):
             seen["boundary"] = expected_disk_older_count
             seen["slot_name"] = expected_slot_name

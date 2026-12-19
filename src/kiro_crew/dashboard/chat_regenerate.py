@@ -767,6 +767,24 @@ async def api_chat_slot_edit_resend(request: web.Request) -> web.Response:
 
     await _crew_pause.ensure_loaded()
     async with slot._lock:
+        # The rewind route's rotated-chat guard, on this sibling door: the cut
+        # below places the edited row by the window alone, which cannot vouch
+        # for rows a rotation moved to the archive. It awaits a store read, so
+        # it runs BEFORE the re-authorization and the busy check: a send that
+        # starts during the read is then refused below instead of having its
+        # task handle replaced. Its answer is acted on only once those pass.
+        from kiro_crew.dashboard.chat_rewind import (
+            _rotated,
+            _rotated_chat_refusal,
+            _rotation_probe,
+        )
+
+        # The generation is read first: a rotation between the two reads then
+        # shows in one of them, and the truncating save refuses on a newer one.
+        rotation_basis, rotated = await asyncio.to_thread(
+            _rotation_probe, state.conversation_log, slot_history_key(slot)
+        )
+
         # Reading the body above was an await, and ``linked_session_key`` can
         # be rebound on an already-live slot by a cron or workflow injection, so
         # a slow caller can be authorized against its own session and land on
@@ -779,6 +797,8 @@ async def api_chat_slot_edit_resend(request: web.Request) -> web.Response:
         busy = _destructive_history_busy(slot)
         if busy is not None:
             return busy
+        if rotated:
+            return _rotated_chat_refusal()
         if _crew_paused(slot):
             return _crew_paused_response(slot)
 
@@ -801,7 +821,7 @@ async def api_chat_slot_edit_resend(request: web.Request) -> web.Response:
         )
         if attached is not None:
             return attached
-        # The probe awaited a store read: a Pause all that landed meanwhile would
+        # The probes awaited store reads: a Pause all that landed meanwhile would
         # drop the edited turn at dispatch after the history was already cut.
         if _crew_paused(slot):
             return _crew_paused_response(slot)
@@ -933,6 +953,10 @@ async def api_chat_slot_edit_resend(request: web.Request) -> web.Response:
         prospective_slot._resumed_count = 0
         prospective_slot.append("user", _bc, "msg msg-u")
         msgs_snapshot = list(prospective_slot.messages)
+        # Paired with the snapshot, so a rotation or a trim of the live window
+        # before the write refuses the save instead of cutting against rows
+        # that moved (``_save_slot_to_history``'s ``expected_disk_older_count``).
+        pre_await_disk_older_count = slot._disk_older_count
         # Which question cards the prospective append retired. Announced at
         # commit time instead, through the LIVE callback the copy was denied.
         retired_question_ids = [
@@ -1422,6 +1446,8 @@ async def api_chat_slot_edit_resend(request: web.Request) -> web.Response:
                     msgs_snapshot,
                     best_effort=False,
                     expected_history_key=expected_history_key,
+                    expected_disk_older_count=pre_await_disk_older_count,
+                    expected_rotation_generation=rotation_basis,
                     # The map-key pin closes both halves of the same-name
                     # recreate race for this edit: the helper's dispatch verify
                     # refuses when the key already changed owner during the
@@ -1510,6 +1536,11 @@ async def api_chat_slot_edit_resend(request: web.Request) -> web.Response:
                 )
                 _sel_native_destroyed("history_save_refused")
                 state.push_slots_update()
+                if await asyncio.to_thread(
+                    _rotated, state.conversation_log, slot_history_key(slot)
+                ):
+                    # A rotation won the race with this edit.
+                    return _rotated_chat_refusal()
                 return web.json_response(
                     {
                         "error": "could not save edited conversation; retry the edit",
