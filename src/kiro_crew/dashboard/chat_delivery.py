@@ -436,6 +436,7 @@ async def steer_into_running_turn(
     delivery_id: str | None = None,
     responsive: bool = False,
     nudge_meta: dict | None = None,
+    loop_wake: bool | None = None,
     automation_origin: bool = False,
     banner: str = "",
     relay_meta: dict | None = None,
@@ -545,7 +546,8 @@ async def steer_into_running_turn(
     implies ``user_origin=False``. A requeue stamps it on the queue entry
     (``AUTOMATION_STEER_META``), so the drained row is a ``nudge`` row too and
     never merges into a person's queued text. Absent for every other caller,
-    which keeps their rows unchanged.
+    which keeps their rows unchanged. ``loop_wake=False`` (a resource wake with
+    ``nudge_meta``) still ends the turn's chat mode as a foreign steer does.
 
     ``automation_origin`` is a sound-only fact established by the server. A peer
     session's ``session_send`` passes it explicitly; ``nudge_meta`` implies it. An app actor alone says who routed the steer, not
@@ -796,7 +798,8 @@ async def steer_into_running_turn(
         # Text not the owner's (a peer's, an app's, a channel user with a dashboard token) may not
         # make a crew-scoped read, and may end the turn's deny-rule chat mode (``note_steer``).
         slot._turn_owner_sent = False
-        note_steer(slot, loop_wake=nudge_meta is not None, state=state)
+        loop_wake = nudge_meta is not None if loop_wake is None else loop_wake
+        note_steer(slot, loop_wake=loop_wake, state=state)
     if admission is not None:
         slot._steer_admissions[message] = admission
     if (
