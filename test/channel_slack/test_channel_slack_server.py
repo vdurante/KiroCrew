@@ -10,6 +10,9 @@ from __future__ import annotations
 import json
 import os
 import sys
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -335,10 +338,18 @@ def test_env_file_must_be_owner_only(tmp_path: Path) -> None:
     assert read_env_file(f) == {"SLACK_BOT_TOKEN": "xoxb-1", "SLACK_APP_TOKEN": "xapp-2"}
 
 
-def _feed(tmp_path: Path, channel_messages: bool = True) -> SocketFeed:
-    feed = SocketFeed("xapp-test", WebClient(token="xoxb-test"), "UBOT", tmp_path / "j.jsonl", 0)
+def _feed(
+    tmp_path: Path,
+    channel_messages: bool = True,
+    log: Callable[..., None] = lambda event, /, **kw: None,
+) -> SocketFeed:
+    feed = SocketFeed(
+        "xapp-test", WebClient(token="xoxb-test"), "UBOT", tmp_path / "j.jsonl", 0, log
+    )
     # No Web API until a test gives one: a name lookup then fails and the id stands.
     feed.web = SimpleNamespace()  # type: ignore[assignment]
+    # No pause between two backfill calls: the test of the pace sets one.
+    feed.pace_s = 0.0
     # Most tests read C1 as a channel a full message subscription delivers.
     if channel_messages:
         feed.full_types, feed.conv_types = {"channel"}, {"C1": "channel"}
@@ -943,6 +954,768 @@ def test_a_backfill_saves_its_start_before_the_first_read(tmp_path: Path) -> Non
     feed.backfill(hello_at=1000.0)
     assert saved[0][("C1", "")] == "100.0"
     assert _feed(tmp_path).gaps == {}
+
+
+def _roots(feed: SocketFeed, count: int) -> None:
+    """*count* journaled top-level messages, the first in D1 and the rest in C1.
+
+    Each is also a thread to backfill, so a pass asks for 2 histories and *count*
+    reply lists.
+    """
+    for n in range(count):
+        conv, ts = ("D1" if n == 0 else "C1"), f"{100 + n}.0"
+        key = f"message:{conv}:{ts}"
+        feed._remember(
+            {
+                "update_id": n + 1,
+                "key": key,
+                "message": {"key": key, "conversation": conv, "message_id": ts},
+            }
+        )
+
+
+def _join_backfills() -> None:
+    # Until none is left: a pass an error ended hands what is left to a new thread.
+    while threads := [t for t in threading.enumerate() if t.name == "slack-backfill"]:
+        for thread in threads:
+            thread.join(10)
+            assert not thread.is_alive()
+
+
+def test_a_hello_storm_runs_one_backfill_and_a_429_ends_the_pass(tmp_path: Path) -> None:
+    """Ten hellos in a row while Slack rate-limits the reads: 32 reply calls, not 300."""
+    from slack_sdk.errors import SlackApiError
+
+    logs: list[str] = []
+    feed = _feed(tmp_path, log=lambda event, /, **kw: logs.append(event))
+    _roots(feed, 30)
+    waits: list[float] = []
+    feed._sleep = waits.append
+    every_hello_sent = threading.Event()
+    count = threading.Lock()
+    seen = {"running": 0, "most": 0, "asked": 0}
+
+    def replies(**kw: Any) -> dict[str, Any]:
+        with count:
+            seen["asked"] += 1
+            seen["running"] += 1
+            seen["most"] = max(seen["most"], seen["running"])
+            limited = seen["asked"] <= 2  # Slack says 429 twice, then answers
+        # The first read is answered after the last hello.
+        assert every_hello_sent.wait(10)
+        with count:
+            seen["running"] -= 1
+        if limited:
+            raise SlackApiError("limited", {"error": "ratelimited"})
+        return {"messages": []}
+
+    feed.web = SimpleNamespace(  # type: ignore[assignment]
+        conversations_history=lambda **kw: {"messages": []}, conversations_replies=replies
+    )
+    for _ in range(10):
+        feed._on_raw('{"type": "hello"}')
+    every_hello_sent.set()
+    _join_backfills()
+    # One pass for the first hello and one for the nine that came during it, each
+    # ended by its first 429; then the rest of the second: every thread read once.
+    assert seen == {"running": 0, "most": 1, "asked": 2 + 30}
+    assert logs == ["backfill_pass"] * 3
+    # A pass starts only after a rest, never on the heels of the one a 429 ended.
+    assert waits == [pytest.approx(300, abs=5)] * 2
+    assert feed.gaps == {} and not feed._filling
+
+
+@pytest.mark.parametrize(("header", "wait"), [("7", 7.0), ("99999", 3600.0), (None, 30.0)])
+def test_the_next_backfill_waits_as_long_as_slack_asked(
+    tmp_path: Path, header: str | None, wait: float
+) -> None:
+    from slack_sdk.errors import SlackApiError
+    from slack_sdk.web import SlackResponse
+
+    limit = SlackResponse(
+        client=None,
+        http_verb="POST",
+        api_url="",
+        req_args={},
+        data={"ok": False, "error": "ratelimited"},
+        headers={"Retry-After": header} if header else {},
+        status_code=429,
+    )
+
+    def limited(cur: Any) -> dict[str, Any]:
+        raise SlackApiError("limited", limit)
+
+    feed = _feed(tmp_path)
+    feed._clock = lambda: 50.0
+    assert feed._read_pages("history", "C1", "100.0", limited) is None
+    assert feed._pass_due == 50.0 + wait and feed.gaps == {("C1", ""): "100.0"}
+
+
+@pytest.mark.parametrize("limits", [1, 4])
+def test_a_later_page_waits_for_slack_without_losing_the_pages_read(
+    tmp_path: Path, limits: int
+) -> None:
+    from slack_sdk.errors import SlackApiError
+    from slack_sdk.web import SlackResponse
+
+    limit = SlackResponse(
+        client=None,
+        http_verb="POST",
+        api_url="",
+        req_args={},
+        data={"ok": False, "error": "ratelimited"},
+        headers={"Retry-After": "7"},
+        status_code=429,
+    )
+    feed = _feed(tmp_path)
+    feed.gaps[("C1", "")] = "100.0"
+    now, pauses, asked = [0.0], [], []
+
+    def pause(secs: float) -> None:
+        pauses.append(secs)
+        now[0] += secs
+
+    def read(cursor: str | None) -> dict[str, Any]:
+        asked.append(cursor)
+        if cursor is None:
+            return {
+                "messages": [{"type": "message", "ts": "102.0", "text": "newer"}],
+                "has_more": True,
+                "response_metadata": {"next_cursor": "page-two"},
+            }
+        if len(asked) <= limits + 1:
+            raise SlackApiError("limited", limit)
+        return {"messages": [{"type": "message", "ts": "101.0", "text": "older"}]}
+
+    feed._clock, feed._sleep, feed.pace_s = (lambda: now[0]), pause, 1.5
+    found = feed._read_pages("history", "C1", "100.0", read)
+    assert pauses == [1.5] + [7.0] * min(limits, 3)
+    assert asked == [None] + ["page-two"] * (min(limits, 3) + 1)
+    assert feed.journal is not None
+    rows = (
+        [json.loads(line) for line in feed.journal.read_text(encoding="utf-8").splitlines()]
+        if feed.journal.exists()
+        else []
+    )
+    if limits == 1:
+        assert isinstance(found, list) and found == []
+        assert [row["message"]["message_id"] for row in rows] == ["101.0", "102.0"]
+        assert feed.gaps == {}
+    else:
+        assert found is None and feed.gaps == {("C1", ""): "100.0"}
+        assert rows == [] and feed._pass_due == now[0] + 7.0
+
+
+def test_a_backfill_spaces_its_calls(tmp_path: Path) -> None:
+    feed = _feed(tmp_path)
+    _roots(feed, 3)
+    now, pauses = [0.0], []
+
+    def pause(secs: float) -> None:
+        pauses.append(secs)
+        now[0] += secs
+
+    feed._clock, feed._sleep, feed.pace_s = (lambda: now[0]), pause, 1.5
+    feed.web = SimpleNamespace(  # type: ignore[assignment]
+        conversations_history=lambda **kw: {"messages": []},
+        conversations_replies=lambda **kw: {"messages": []},
+    )
+    feed.backfill(hello_at=1000.0)
+    assert pauses == [1.5] * 4  # five calls: two histories and three reply lists
+
+
+def test_a_backfill_skips_what_a_read_since_its_hello_already_covers(tmp_path: Path) -> None:
+    feed = _feed(tmp_path)
+    _roots(feed, 3)
+    now, asked = [1000.0], []
+    feed._clock = lambda: now[0]
+
+    def read(**kw: Any) -> dict[str, Any]:  # each read takes ten seconds
+        asked.append(kw.get("ts") or kw["channel"])
+        now[0] += 10
+        return {"messages": []}
+
+    # The start window is on: it must not bring back a conversation left out as read.
+    feed.seed_since_s = 60.0
+    feed.web = SimpleNamespace(  # type: ignore[assignment]
+        conversations_history=read,
+        conversations_replies=read,
+        users_conversations=lambda **kw: {"channels": [{"id": "D1"}, {"id": "C1"}]},
+    )
+    feed.backfill(hello_at=2000.0, since=990.0)
+    assert asked == ["D1", "C1", "102.0", "101.0", "100.0"]  # begun at 1000, 1010, ... 1040
+    # The rest of a pass for that same hello: every read began well after it.
+    feed.backfill(hello_at=2000.0, since=990.0)
+    assert len(asked) == 5
+    # A hello that came while the pass ran, at 1015: only the reads begun more
+    # than a few seconds after it (1030, 1040) hold everything sent before it.
+    feed.backfill(hello_at=2000.0, since=1015.0)
+    assert asked[5:] == ["D1", "C1", "102.0"]
+    # A hello after every read: something may have been missed anywhere again.
+    feed.backfill(hello_at=2000.0, since=now[0])
+    assert len(asked) == 8 + 5
+
+
+def test_hellos_during_a_backfill_ask_for_one_pass_from_the_first_judged_by_the_last(
+    tmp_path: Path,
+) -> None:
+    feed = _feed(tmp_path)
+    ticks = iter(range(1000, 2000))
+    feed._clock = lambda: float(next(ticks))
+    feed._filling = True  # a pass is running
+    before = time.time()
+    feed._on_raw('{"type": "hello"}')
+    between = time.time()
+    feed._on_raw('{"type": "hello"}')
+    assert feed._again is not None
+    hello_at, since = feed._again
+    # Marks from before the first hello, so nothing missed before it is passed
+    # over; skips judged from the last, so a read made before it is made again.
+    assert before <= hello_at <= between and since == 1001.0
+
+
+def test_an_unfinished_backfill_keeps_its_first_hello_when_a_later_one_waits(
+    tmp_path: Path,
+) -> None:
+    feed = _feed(tmp_path)
+    calls: list[tuple[float, float]] = []
+
+    def backfill(hello_at: float, since: float) -> bool:
+        calls.append((hello_at, since))
+        if len(calls) == 1:
+            feed._again = (200.0, 2000.0)
+            raise TimeoutError("conversation listing timed out")
+        return True
+
+    feed.backfill = backfill  # type: ignore[method-assign]
+    feed._again, feed._filling = (100.0, 1000.0), True
+    feed._sleep = lambda secs: None
+    feed._fill()
+    _join_backfills()
+    assert calls == [(100.0, 1000.0), (100.0, 2000.0)]
+    assert feed._again is None and not feed._filling
+
+
+def test_the_backfill_reads_with_a_client_that_does_not_retry_a_429(tmp_path: Path) -> None:
+    from slack_sdk.http_retry.builtin_handlers import RateLimitErrorRetryHandler
+
+    from kirocrew_channel_slack.server import web_client
+
+    def retries_429(client: WebClient) -> bool:
+        return any(isinstance(h, RateLimitErrorRetryHandler) for h in client.retry_handlers)
+
+    base = "http://127.0.0.1:1/"
+    assert retries_429(web_client(base, "xoxb-test"))
+    reads = web_client(base, "xoxb-test", rate_limit=False)
+    assert not retries_429(reads) and len(reads.retry_handlers) == 1  # a dropped connection
+    # The feed reads history and replies through the client given for that.
+    feed = _feed(tmp_path)
+    asked: list[str] = []
+    _roots(feed, 1)
+    feed.reads = SimpleNamespace(  # type: ignore[assignment]
+        conversations_history=lambda **kw: asked.append("history") or {"messages": []},
+        conversations_replies=lambda **kw: asked.append("replies") or {"messages": []},
+    )
+    feed.backfill(hello_at=1000.0)
+    assert asked == ["history", "replies"]
+
+
+def test_a_reconnect_right_after_a_backfill_rests_before_it_reads_again(tmp_path: Path) -> None:
+    from kirocrew_channel_slack import socket_feed
+
+    feed = _feed(tmp_path)
+    _roots(feed, 3)
+    now, pauses, asked = [1000.0], [], []
+
+    def pause(secs: float) -> None:
+        pauses.append(secs)
+        now[0] += secs
+
+    feed._clock, feed._sleep = (lambda: now[0]), pause
+    feed.web = SimpleNamespace(  # type: ignore[assignment]
+        conversations_history=lambda **kw: asked.append(kw) or {"messages": []},
+        conversations_replies=lambda **kw: asked.append(kw) or {"messages": []},
+    )
+    feed._on_raw('{"type": "hello"}')
+    _join_backfills()
+    assert len(asked) == 5 and pauses == []
+    # The socket broke and came back at once: no second burst of reads on its heels.
+    feed._on_raw('{"type": "hello"}')
+    _join_backfills()
+    assert pauses == [300.0] and len(asked) == 10
+    assert socket_feed.BACKFILL_REST_S == 300
+
+
+def test_a_waiting_backfill_saves_its_starts_across_a_restart(tmp_path: Path) -> None:
+    feed = _feed(tmp_path)
+    _roots(feed, 2)
+    now, pauses, asked, saved = [1000.0], [], [], []
+    feed._clock = lambda: now[0]
+    feed.web = SimpleNamespace(  # type: ignore[assignment]
+        conversations_history=lambda **kw: {"messages": []},
+        conversations_replies=lambda **kw: {"messages": []},
+    )
+    feed._on_raw('{"type": "hello"}')
+    _join_backfills()
+    assert feed.gaps == {}
+
+    def pause(secs: float) -> None:
+        pauses.append(secs)
+        now[0] += secs
+        key, message = message_update(
+            {"type": "message", "channel": "C1", "ts": "2000.0", "text": "live"}, "UBOT"
+        ) or ("", {})
+        feed.take(key, message)
+        restarted = _feed(tmp_path)
+        saved.append(dict(restarted.gaps))
+        restarted.web = SimpleNamespace(  # type: ignore[assignment]
+            conversations_history=lambda **kw: asked.append(kw) or {"messages": []},
+            conversations_replies=lambda **kw: {"messages": []},
+        )
+        restarted.backfill(hello_at=3000.0)
+
+    feed._sleep = pause
+    feed._on_raw('{"type": "hello"}')
+    _join_backfills()
+    assert pauses == [300.0]
+    assert saved[0][("C1", "")] == "101.0"
+    assert [call["oldest"] for call in asked if call["channel"] == "C1"] == ["101.0"]
+
+
+def test_a_gap_that_keeps_failing_is_dropped_and_a_gone_thread_at_once(tmp_path: Path) -> None:
+    from slack_sdk.errors import SlackApiError
+
+    from kirocrew_channel_slack import socket_feed
+
+    def fail(error: str) -> Callable[[Any], dict[str, Any]]:
+        def call(cur: Any) -> dict[str, Any]:
+            raise SlackApiError("no", {"error": error})
+
+        return call
+
+    logs: list[str] = []
+    feed = _feed(tmp_path, log=lambda event, /, **kw: logs.append(event))
+    for _ in range(socket_feed.GAP_TRIES - 1):
+        assert feed._read_pages("history", "C1", "100.0", fail("internal_error")) == []
+        assert feed.gaps == {("C1", ""): "100.0"} and logs == []
+    # A read that works in between starts the count again.
+    feed._read_pages("history", "C1", "100.0", lambda cur: {"messages": []})
+    for _ in range(socket_feed.GAP_TRIES - 1):
+        feed._read_pages("history", "C1", "100.0", fail("internal_error"))
+    assert feed.gaps == {("C1", ""): "100.0"}
+    feed._read_pages("history", "C1", "100.0", fail("internal_error"))
+    assert feed.gaps == {} and logs == ["backfill_dropped"]
+
+    # A read that never loads counts the same, and ends the pass each time.
+    def slow(cur: Any) -> dict[str, Any]:
+        raise TimeoutError("timed out")
+
+    for _ in range(socket_feed.GAP_TRIES - 1):
+        with pytest.raises(TimeoutError):
+            feed._read_pages("history", "C9", "5.0", slow)
+    # Given up at the fifth: the pass goes on to the gaps after it.
+    assert feed._read_pages("history", "C9", "5.0", slow) == []
+    assert feed.gaps == {} and logs == ["backfill_dropped"] * 2
+    # A deleted thread's gap is dropped at once; its tracking marks are kept.
+    _roots(feed, 2)
+    feed.kept_threads[("C1", "101.0")] = "101.0"
+    feed._read_pages("replies", "C1", "101.0", fail("thread_not_found"), "101.0")
+    assert feed.latest_thread[("C1", "101.0")] == "101.0"
+    assert feed.kept_threads[("C1", "101.0")] == "101.0"
+    assert logs == ["backfill_dropped"] * 3 and _feed(tmp_path).gaps == {}
+    asked: list[str] = []
+    feed.web = SimpleNamespace(  # type: ignore[assignment]
+        conversations_history=lambda channel, **kw: asked.append(channel) or {"messages": []},
+        conversations_replies=lambda ts, **kw: asked.append(ts) or {"messages": []},
+    )
+    # The same catch-up leaves out both the given-up conversation and thread.
+    assert feed.backfill(hello_at=1000.0)
+    assert asked == ["D1", "100.0"]
+    assert feed.latest["C1"] == "101.0"
+    assert feed.latest_thread[("C1", "101.0")] == "101.0"
+    feed._again = (1000.0, feed._clock())
+    feed._fill()
+    assert feed._again is None and not feed._filling
+    asked.clear()
+    # A conversation whose saved start was given up is still read on the next
+    # connect, from the newest message held: nothing sent later is passed over.
+    feed.backfill(hello_at=1000.0)
+    assert asked == ["D1", "C1", "101.0", "100.0"]
+
+
+def test_an_error_that_is_not_slack_s_ends_the_pass_and_its_rest_is_read_later(
+    tmp_path: Path,
+) -> None:
+    logs: list[str] = []
+    feed = _feed(tmp_path, log=lambda event, /, **kw: logs.append(event))
+    _roots(feed, 2)
+    asked, kept = [], []
+
+    def history(channel: str, **kw: Any) -> dict[str, Any]:
+        asked.append(channel)
+        if len(asked) == 2:  # the second read times out, once
+            kept.append(dict(feed.gaps))
+            raise TimeoutError("timed out")
+        return {"messages": []}
+
+    feed.web = SimpleNamespace(  # type: ignore[assignment]
+        conversations_history=history, conversations_replies=lambda **kw: {"messages": []}
+    )
+    waits: list[float] = []
+    feed._sleep = waits.append
+    ticks = iter(range(1000, 100_000, 10))
+    feed._clock = lambda: float(next(ticks))  # each look at the clock is ten seconds later
+    feed._on_raw('{"type": "hello"}')
+    _join_backfills()
+    # The pass ended at the timeout with its unread starts saved. After a rest (300 s
+    # less one look at the clock) its rest was read: C1 again, and not D1, which the
+    # first pass had read whole.
+    assert logs == ["backfill_pass", "backfill_crashed", "backfill_pass"]
+    assert kept == [{("C1", ""): "101.0", ("D1", "100.0"): "100.0", ("C1", "101.0"): "101.0"}]
+    assert asked == ["D1", "C1", "C1"] and waits == [290.0]
+    assert feed.gaps == {} and not feed._filling
+
+
+class _FakeClient:
+    """A Socket Mode client that is up or down as the test says."""
+
+    def __init__(self, up: list[bool], fail: Exception | None = None) -> None:
+        self.up, self.fail, self.closed = up, fail, False
+
+    def connect(self) -> None:
+        if self.fail:
+            raise self.fail
+
+    def is_connected(self) -> bool:
+        return self.up[0]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _down_link(
+    tmp_path: Path, fail: Exception | None = None
+) -> tuple[SocketFeed, list[float], list[float], list[_FakeClient], list[Any], list[bool]]:
+    """A feed whose every new client is down, on a clock the test moves. Returns it
+    with the clock, the waits before each reconnect, the clients made, the log and
+    the switch that brings the clients up."""
+    logs: list[Any] = []
+    feed = _feed(tmp_path, log=lambda event, /, **kw: logs.append((event, kw)))
+    now, waits, made, up = [1000.0], [], [], [False]
+
+    def pause(secs: float) -> None:
+        waits.append(secs)
+        now[0] += secs
+
+    def make() -> _FakeClient:
+        made.append(_FakeClient(up, fail))
+        return made[-1]
+
+    feed._clock, feed._sleep, feed._new_client = (lambda: now[0]), pause, make  # type: ignore
+    feed.client = make()  # type: ignore[assignment]
+    feed._opened_at = now[0]  # as start() notes it
+    return feed, now, waits, made, logs, up
+
+
+def test_a_link_that_keeps_breaking_is_reopened_ever_more_slowly_and_never_given_up(
+    tmp_path: Path,
+) -> None:
+    feed, now, waits, made, logs, up = _down_link(tmp_path)
+    for _ in range(300):
+        now[0] += 1  # the watch finds the socket down a second later
+        feed._reconnect()
+    # Each wait is twice the last, up to the cap: from then on 12 tries an hour.
+    assert waits[:7] == [5, 10, 20, 40, 80, 160, 300] and set(waits[6:]) == {300}
+    # Never given up: a new client, and one log line, for every try.
+    assert len(made) == 1 + 300 and all(old.closed for old in made[1:])
+    assert {event for event, _ in logs} == {"socket_reconnect"}
+    assert [line["wait_s"] for _, line in logs] == waits
+    # The first found the session closed; each later one follows a connect that failed.
+    assert [line["cause"] for _, line in logs[:3]] == ["session_dead"] + ["connect_failed"] * 2
+    # A try that comes up and stays up a minute ends the row: its break is
+    # reopened at once, and the wait after the next short one starts from the beginning.
+    up[0] = True
+    feed._reconnect()
+    assert feed.client is made[-1] and made[0].closed and not made[-1].closed
+    up[0] = False
+    now[0] += 60
+    feed._reconnect()
+    assert len(waits) == 301 and logs[-1][1]["wait_s"] == 0.0 and logs[-1][1]["lived_s"] == 60.0
+    now[0] += 1
+    feed._reconnect()
+    assert waits[-1] == 5
+
+
+def test_a_connect_that_fails_waits_longer_and_keeps_the_client_in_place(tmp_path: Path) -> None:
+    feed, now, waits, made, logs, _up = _down_link(tmp_path, OSError("network is unreachable"))
+    for _ in range(3):
+        now[0] += 1
+        feed._reconnect()
+    assert waits == [5, 10, 20] and feed.client is made[0] and not made[0].closed
+    assert all(new.closed for new in made[1:])
+    assert logs.count(("socket_connect_failed", {"error": "OSError"})) == 3
+
+
+def test_a_slow_first_connect_does_not_count_as_session_life(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feed, now, waits, _made, logs, _up = _down_link(tmp_path)
+    connect = _FakeClient.connect
+
+    def slow_connect(client: _FakeClient) -> None:
+        now[0] += 59.0
+        connect(client)
+
+    monkeypatch.setattr(_FakeClient, "connect", slow_connect)
+    monkeypatch.setattr(feed, "_watch", lambda: None)
+    feed.start()
+    for thread in threading.enumerate():
+        if thread.name == "slack-reconnect":
+            thread.join(10)
+            assert not thread.is_alive()
+    assert feed._opened_at == now[0]
+    now[0] += 2.0
+    feed._reconnect()
+    assert waits == [5.0]
+    assert logs[0][1]["lived_s"] == 2.0
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_a_slow_connect_does_not_count_as_a_session_that_lasted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed: bool
+) -> None:
+    feed, now, waits, _made, _logs, up = _down_link(
+        tmp_path, OSError("network is unreachable") if failed else None
+    )
+    up[0] = not failed
+    connect = _FakeClient.connect
+
+    def slow_connect(client: _FakeClient) -> None:
+        now[0] += 59.0
+        connect(client)
+
+    monkeypatch.setattr(_FakeClient, "connect", slow_connect)
+    feed._reconnect()
+    assert feed._opened_at == now[0]
+    now[0] += 2.0
+    feed._reconnect()
+    assert waits == [5.0, 10.0]
+    assert feed._opened_at == now[0]
+
+
+def test_the_reconnect_line_says_why_the_session_ended(tmp_path: Path) -> None:
+    feed, now, _waits, _made, logs, up = _down_link(tmp_path)
+    up[0] = True  # each new client comes up
+
+    def line() -> dict[str, Any]:
+        feed._reconnect()
+        assert logs[-1][0] == "socket_reconnect"
+        return {name: logs[-1][1][name] for name in ("cause", "reason", "lived_s")}
+
+    # Slack's own message, with the one word it gives as its reason.
+    now[0] += 7200
+    feed._on_raw('{"type": "disconnect", "reason": "refresh_requested", "debug_info": {"x": 1}}')
+    assert feed._asked
+    assert line() == {"cause": "slack_disconnect", "reason": "refresh_requested", "lived_s": 7200.0}
+    # A reason that is not one plain word is left out.
+    feed._on_raw(json.dumps({"type": "disconnect", "reason": "see https://example.test/?t=1"}))
+    assert line()["reason"] == ""
+    # An error on the socket: its type and errno, never its message.
+    now[0] += 90
+    feed._on_socket_error(BrokenPipeError(32, "what the socket said"))
+    assert line() == {"cause": "socket_error", "reason": "BrokenPipeError 32", "lived_s": 90.0}
+    # Neither: the watch found the session closed.
+    now[0] += 3
+    assert line() == {"cause": "session_dead", "reason": "", "lived_s": 3.0}
+    assert "what the socket said" not in json.dumps([kw for _, kw in logs], default=str)
+
+
+def test_slack_s_disconnect_message_brings_a_new_client_before_the_old_is_closed(
+    tmp_path: Path,
+) -> None:
+    feed = _feed(tmp_path)
+    old, new = feed.client, _FakeClient([True])
+    made, closed = threading.Event(), threading.Event()
+    seen: list[bool] = []
+    close = old.close
+
+    def close_old() -> None:
+        seen.append(feed.client is new)  # the new client is in place first
+        close()
+        closed.set()
+
+    old.connect = lambda: None  # type: ignore[method-assign]
+    old.is_connected = lambda: True  # type: ignore[method-assign]
+    old.close = close_old  # type: ignore[method-assign]
+    feed._new_client = lambda: made.set() or new  # type: ignore
+    feed._sleep = lambda secs: None  # no wait before the reconnect
+    feed.start()
+    try:
+        # As Slack sends it before it ends a connection, through the SDK's own path
+        # for a received message: the feed opens the new client, and the SDK's own
+        # reconnect for this message does nothing.
+        old._on_message('{"type": "disconnect", "reason": "refresh_requested"}')
+        assert made.wait(10) and closed.wait(10)
+        assert seen == [True] and feed.client is new
+    finally:
+        feed.stop()
+    assert new.closed
+
+
+def test_a_socket_error_is_logged_with_its_frames_now_and_then(tmp_path: Path) -> None:
+    from kirocrew_channel_slack import socket_feed
+
+    logs: list[Any] = []
+    feed = _feed(tmp_path, log=lambda event, /, **kw: logs.append((event, kw)))
+    now = [1000.0]
+    feed._clock = lambda: now[0]
+    message = " ".join(["what", "the", "socket", "said"])
+    try:
+        raise BrokenPipeError(32, message)
+    except BrokenPipeError as exc:
+        error = exc
+    for _ in range(100):
+        feed.client._on_error(error)  # the SDK's own path to the listener
+    assert len(logs) == 1 and logs[0][0] == "socket_error"
+    assert logs[0][1]["error"] == "BrokenPipeError" and logs[0][1]["errno"] == 32
+    assert "test_channel_slack_server.py" in "".join(logs[0][1]["trace"])
+    assert message not in json.dumps(logs[0][1])  # frames only, never the message
+    now[0] += socket_feed.ERROR_TRACE_EVERY_S
+    feed.client._on_error(error)
+    assert len(logs) == 2 and logs[1][1]["count"] == 101
+
+
+def _ws_frame(opcode: int, payload: bytes = b"") -> bytes:
+    return bytes([0x80 | opcode, len(payload)]) + payload  # payloads here are short
+
+
+def _ws_read(conn: Any) -> int:
+    """Read one frame a client sent (masked) and return its opcode."""
+
+    def exact(count: int) -> bytes:
+        data = b""
+        while len(data) < count:
+            chunk = conn.recv(count - len(data))
+            if not chunk:
+                raise ConnectionError("closed")
+            data += chunk
+        return data
+
+    first, second = exact(2)
+    size = second & 0x7F
+    if size == 126:
+        size = int.from_bytes(exact(2), "big")
+    exact(4 + size)  # the mask and the payload
+    return first & 0x0F
+
+
+def test_a_session_after_a_real_break_stays_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A fake Slack over loopback TLS ends session 1 after one ping and holds
+    session 2. On CPython 3.12 the SDK's receive thread keeps the first break as a
+    stale ``ssl`` error and reads "no data yet" on session 2 as that error, so a
+    client reused for session 2 closes it at once, and every session after it."""
+    import socket
+    import ssl
+    import subprocess
+
+    from slack_sdk.socket_mode import SocketModeClient
+    from slack_sdk.socket_mode.builtin import connection as sdk_connection
+
+    from kiro_crew.platform_compat import trusted_system_bin
+
+    openssl = trusted_system_bin("openssl")
+    if openssl is None:
+        pytest.skip("openssl not available in a trusted system directory")
+    cert, key = tmp_path / "cert.pem", tmp_path / "key.pem"
+    subprocess.run(
+        [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=127.0.0.1"]
+        + ["-days", "1", "-keyout", str(key), "-out", str(cert)],
+        check=True,
+        capture_output=True,
+        cwd=str(tmp_path),
+    )
+    served = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    served.load_cert_chain(str(cert), str(key))
+    trusted = ssl.create_default_context(cafile=str(cert))
+    trusted.check_hostname = False  # the certificate names no address
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    sessions: list[int] = []
+    held = threading.Event()
+
+    def session(conn: Any, number: int) -> None:
+        try:
+            request = b""
+            while b"\r\n\r\n" not in request:
+                request += conn.recv(4096)
+            conn.sendall(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                b"Connection: Upgrade\r\nSec-WebSocket-Accept: test-accept\r\n\r\n"
+            )
+            conn.sendall(_ws_frame(0x1, b'{"type": "hello"}'))
+            conn.settimeout(0.3)
+            pongs = 0
+            while True:
+                try:
+                    opcode = _ws_read(conn)
+                except TimeoutError:
+                    if number == 1:
+                        # As Slack ends an old connection: one ping, then gone.
+                        conn.sendall(_ws_frame(0x9, b"ping"))
+                        conn.close()
+                        return
+                    conn.sendall(_ws_frame(0x9, b"ping"))
+                    continue
+                if opcode == 0x9:
+                    conn.sendall(_ws_frame(0xA))
+                elif opcode == 0xA:
+                    pongs += 1
+                    if pongs == 10:  # ten pings answered, 0.3 s apart: three seconds up
+                        held.set()
+        except OSError:
+            pass  # the client closed it
+
+    def accept_loop() -> None:
+        while True:
+            try:
+                conn, _ = listener.accept()
+                sessions.append(len(sessions) + 1)
+                tls = served.wrap_socket(conn, server_side=True)
+            except OSError:
+                return
+            threading.Thread(target=session, args=(tls, sessions[-1]), daemon=True).start()
+
+    def tls_socket(
+        server_hostname: str, server_port: int, receive_timeout: float, ssl_context: Any, **kw: Any
+    ) -> Any:
+        # The SDK's own TLS branch, which it takes on port 443 only.
+        sock = socket.create_connection((server_hostname, server_port), receive_timeout)
+        return ssl_context.wrap_socket(sock, server_hostname=server_hostname)
+
+    monkeypatch.setattr(sdk_connection, "_establish_new_socket_connection", tls_socket)
+    # WebSocket accept validation is not what this reconnect test exercises.
+    monkeypatch.setattr(sdk_connection, "_validate_sec_websocket_accept", lambda key, headers: True)
+    port = listener.getsockname()[1]
+    monkeypatch.setattr(
+        SocketModeClient, "issue_new_wss_url", lambda self: f"wss://127.0.0.1:{port}/link"
+    )
+    threading.Thread(target=accept_loop, daemon=True).start()
+    feed = SocketFeed(
+        "xapp-test", WebClient(token="xoxb-test", ssl=trusted), "UBOT", tmp_path / "j.jsonl", 0
+    )
+    feed._sleep = lambda secs: None  # type: ignore[assignment]  # no wait before the reconnect
+    feed.start()
+    try:
+        # A minute: a break the SDK meets as a plain end of data, and not as an
+        # error, is noticed only by its fifth failed ping, 25 seconds on.
+        assert held.wait(60), f"no session was held: {len(sessions)} opened"
+        assert feed.client.is_connected() and sessions == [1, 2]
+    finally:
+        feed.stop()
+        listener.close()
 
 
 def test_a_restored_pending_message_is_passed_to_on_event(tmp_path: Path) -> None:

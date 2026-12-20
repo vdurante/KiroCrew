@@ -17,6 +17,14 @@ and ``ts``, so the key check also keeps them single.
 
 The Socket Mode client is the official ``slack_sdk`` one (``builtin`` transport,
 no extra dependency); its listeners run on its own threads, hence the lock.
+
+A link that keeps breaking must not turn into a storm of Slack calls. One
+backfill runs at a time, at a steady pace, and reads nothing a read since its
+hello already covers. An HTTP 429 on a later page retries that page at most three
+times after Slack's wait; otherwise it ends the pass, and the next one waits as
+long as Slack asked and never starts right after the last. A reconnect after a
+short-lived session waits, twice as long each time up to a cap, and every
+reconnect opens a new client (:meth:`SocketFeed._new_client` says why).
 """
 
 from __future__ import annotations
@@ -25,7 +33,8 @@ import json
 import os
 import threading
 import time
-from collections import OrderedDict
+import traceback
+from collections import Counter, OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import IO, Any
@@ -65,9 +74,56 @@ CLOCK_SKEW_S = 5.0
 # by newer activity is not re-read; the log says backfill_thread_dropped. Raise
 # it, or keep a durable per-thread mark file, if bots work in more threads at once.
 BACKFILL_THREADS = 200
+#: Seconds between two Web API calls of one backfill, so a pass over every tracked
+#: thread stays under Slack's limit for these reads (about 50 a minute per method).
+BACKFILL_PACE_S = 1.5
+#: Backfills in a row that may fail on one gap before its range is given up.
+GAP_TRIES = 5
+#: Rate-limit waits allowed for one page after the first page of a gap.
+PAGE_RATE_LIMIT_WAITS = 3
+#: The error no later read heals: the gap is dropped the first time.
+THREAD_GONE = "thread_not_found"
+#: The wait after an HTTP 429 that names none, and the longest wait taken from one.
+RETRY_AFTER_S = 30.0
+RETRY_AFTER_MAX_S = 3600.0
+#: Seconds from the end of one backfill to the start of the next, so reconnects
+#: that follow each other closely share one: a message sent in between waits at
+#: most this long.
+BACKFILL_REST_S = 300.0
+#: A session that ends sooner than this after it was opened is short-lived.
+SHORT_SESSION_S = 60.0
+#: The wait before the reconnect that follows one short-lived session. It doubles
+#: with each further one in a row, up to the cap; a session that lasts ends the row.
+RECONNECT_FIRST_S = 5.0
+RECONNECT_CAP_S = 300.0
+#: Seconds between two looks at whether the socket is still open.
+RECONNECT_POLL_S = 1.0
+#: Seconds between two logged socket error tracebacks.
+ERROR_TRACE_EVERY_S = 600.0
 #: Conversation kinds listed for the start window. Private channels and group DMs
 #: need groups:read / mpim:read, which the app may not hold.
 SEED_TYPES = "public_channel,im"
+
+
+def _retry_after(exc: SlackApiError) -> float | None:
+    """The seconds Slack asked to wait when *exc* is a rate limit (HTTP 429), else None."""
+    resp = exc.response
+    if getattr(resp, "status_code", 0) != 429 and resp.get("error") != "ratelimited":
+        return None
+    raw = str((getattr(resp, "headers", None) or {}).get("Retry-After", "")).strip()
+    return min(float(raw), RETRY_AFTER_MAX_S) if raw.isdigit() else RETRY_AFTER_S
+
+
+class _Client(SocketModeClient):
+    """The SDK's client, which never reconnects by itself.
+
+    Its own reconnects are off (``auto_reconnect_enabled``). The one it still
+    makes, for Slack's ``disconnect`` message, does nothing here: the feed reads
+    that message itself (``SocketFeed._on_raw``) and opens a new client.
+    """
+
+    def connect_to_new_endpoint(self, force: bool = False) -> None:
+        return None
 
 
 def _envelope_team(kind: str, payload: dict[str, Any]) -> str:
@@ -248,6 +304,7 @@ class SocketFeed:
         log: Callable[..., None] = lambda event, /, **kw: None,
         seed_since_s: float = 0,
         team_id: str = "",
+        reads: WebClient | None = None,
     ):
         self.web, self.bot_user, self.journal, self.log = web, bot_user, journal, log
         #: The workspace the token signed in to, the one the posture admitted. An
@@ -286,6 +343,40 @@ class SocketFeed:
         #: from the name cache: a name's TTL or eviction must not turn a person
         #: already classified into an unclassified one when Slack then fails.
         self._bot_users: dict[str, bool] = {}
+        #: The clock and the wait every bound below is measured with; ``stop`` ends a wait.
+        self._clock: Callable[[], float] = time.monotonic
+        self._halt = threading.Event()
+        self._sleep: Callable[[float], Any] = self._halt.wait
+        #: Reconnects: the wait the last short-lived session earned, when the socket
+        #: was last opened, what wakes the thread that watches it, and whether
+        #: Slack asked for a new connection.
+        self._wait, self._opened_at = 0.0, 0.0
+        self._wake = threading.Event()
+        self._asked = False
+        #: Why the current session ended, for the reconnect's log line: (cause,
+        #: reason). The reason is Slack's own ``disconnect`` reason, or an error's
+        #: type and errno, never a message text.
+        self._drop: tuple[str, str] | None = None
+        self._socket_args = (app_token, web)
+        #: Socket errors seen, and when the next traceback may be logged.
+        self._socket_errors, self._trace_due = 0, 0.0
+        #: Backfills: whether one runs, and the first hello that came during it, as
+        #: (its time, this clock's time): one more pass is owed from there.
+        self._filling = False
+        self._again: tuple[float, float] | None = None
+        #: When the next call and the next pass may start, and the seconds between calls.
+        self._call_due, self._pass_due = 0.0, 0.0
+        self.pace_s = BACKFILL_PACE_S
+        #: Per gap: when it was last read whole (this clock), and the backfills in a
+        #: row that failed on it. And this pass's counts, for its one log line.
+        self._read_at: dict[tuple[str, str], float] = {}
+        self._gap_fails: dict[tuple[str, str], int] = {}
+        #: Gaps given up during this catch-up; a finished pass lets the next hello try them.
+        self._given_up: set[tuple[str, str]] = set()
+        self._pass: Counter[str] = Counter()
+        #: The client for the backfill's reads, when not :attr:`web`: one that does
+        #: not retry an HTTP 429 by itself, so this feed controls every wait.
+        self.reads = reads
         #: Seconds of history to read, on start, in a conversation the bot is in but
         #: has no mark for. 0 (the default) reads nothing older than this process.
         self.seed_since_s = seed_since_s
@@ -313,10 +404,105 @@ class SocketFeed:
                     continue  # a line cut by kill -9 mid-write; its envelope was never acked
         self._loading = False
         self.seq = max([start_seq] + [int(r["update_id"]) for r in self._rows])
-        self.client = SocketModeClient(
-            app_token=app_token, web_client=web, on_message_listeners=[self._on_raw]
+        self.client = self._new_client()
+
+    def _new_client(self) -> _Client:
+        """A Socket Mode client with threads of its own, used for one session only.
+
+        CPython 3.12's ``ssl`` leaves a real connection error on the thread that met
+        it, and that thread then reads "no data yet" on every later socket as the
+        same error. The SDK reads all of a client's sessions on one thread, so a
+        client that lost a session closes each new, healthy one within milliseconds.
+        """
+        app_token, web = self._socket_args
+        client = _Client(
+            app_token=app_token,
+            web_client=web,
+            auto_reconnect_enabled=False,
+            on_message_listeners=[self._on_raw],
+            on_error_listeners=[self._on_socket_error],
         )
-        self.client.socket_mode_request_listeners.append(self._on_request)
+        client.socket_mode_request_listeners.append(self._on_request)
+        return client
+
+    def _watch(self) -> None:
+        """Open a new client whenever the socket is down or Slack asks for one, for
+        as long as the feed runs. On a thread of its own: closing a client joins the
+        SDK's threads, so it is never done from one of them."""
+        while True:
+            self._wake.wait(RECONNECT_POLL_S)
+            self._wake.clear()
+            if self._halt.is_set():
+                return
+            asked, self._asked = self._asked, False
+            if asked or not self.client.is_connected():
+                self._reconnect()
+
+    def _reconnect(self) -> None:
+        """Replace the client, after the wait its last session earned.
+
+        After a short-lived session (a connect that failed counts as one) the wait
+        is twice the last, up to :data:`RECONNECT_CAP_S`; after one that lasted
+        there is none. One log line for each.
+        """
+        lived = self._clock() - self._opened_at
+        short = lived < SHORT_SESSION_S
+        self._wait = min(max(self._wait * 2, RECONNECT_FIRST_S), RECONNECT_CAP_S) if short else 0.0
+        # Why the session ended: what was noted for it, else the watch found it closed.
+        (cause, reason), self._drop = self._drop or ("session_dead", ""), None
+        self.log(
+            "socket_reconnect",
+            wait_s=self._wait,
+            cause=cause,
+            reason=reason,
+            lived_s=round(lived, 1),
+        )
+        if self._wait and self._sleep(self._wait):
+            return  # stopped meanwhile
+        # On a thread that ends with the attempt: an error it meets while it
+        # connects must not stay on the thread that makes the next attempt.
+        attempt = threading.Thread(target=self._open, name="slack-connect", daemon=True)
+        attempt.start()
+        attempt.join()
+
+    def _open(self) -> None:
+        new, failed = self._new_client(), ""
+        try:
+            new.connect()
+        except Exception as exc:  # noqa: BLE001 - the next attempt waits longer
+            error = exc.response.get("error") if isinstance(exc, SlackApiError) else None
+            failed = str(error or type(exc).__name__)
+            self.log("socket_connect_failed", error=failed)
+        self._opened_at = self._clock()
+        with self._lock:
+            # The old one is closed only once the new one is up, so a connection
+            # Slack asked to replace keeps bringing events until then.
+            up = new.is_connected() and not self._halt.is_set()
+            if up:
+                self.client, new = new, self.client
+        new.close()
+        # An error the old client met while it was closed says nothing about the
+        # new session; a connect that failed is why the next reconnect comes.
+        self._drop = None if up else ("connect_failed", failed or (self._drop or ("", ""))[1])
+
+    def _on_socket_error(self, error: Exception) -> None:
+        """Log where a socket error was raised: the frames, never its message."""
+        now = self._clock()
+        errno = getattr(error, "errno", None)
+        self._drop = ("socket_error", f"{type(error).__name__} {errno or ''}".strip())
+        with self._lock:
+            self._socket_errors += 1
+            count = self._socket_errors
+            if now < self._trace_due:
+                return
+            self._trace_due = now + ERROR_TRACE_EVERY_S
+        self.log(
+            "socket_error",
+            error=type(error).__name__,
+            errno=getattr(error, "errno", None),
+            count=count,
+            trace=traceback.format_tb(error.__traceback__),
+        )
 
     def _remember(self, row: dict[str, Any]) -> None:
         self._rows.append(row)
@@ -408,19 +594,79 @@ class SocketFeed:
         return False
 
     def _on_raw(self, raw: str) -> None:
-        if '"hello"' not in raw:
+        if '"hello"' not in raw and '"disconnect"' not in raw:
             return
         try:
-            if json.loads(raw).get("type") != "hello":
-                return
-        except ValueError:
+            message = json.loads(raw)
+            kind = message.get("type")
+        except (ValueError, AttributeError):
+            return
+        if kind == "disconnect":
+            # Slack ends this connection soon and asks for a new one. Its reason
+            # is one word (refresh_requested, warning, link_disabled); anything
+            # else is left out of the log.
+            reason = str(message.get("reason") or "")
+            known = reason.replace("_", "").isalnum() and len(reason) <= 40
+            self._drop = ("slack_disconnect", reason if known else "")
+            self._asked = True
+            self._wake.set()
+            return
+        if kind != "hello":
             return
         # Taken here, on the hello: a live message this connection brings may be
         # journaled before the backfill thread reads its marks.
         hello_at = time.time()
-        threading.Thread(
-            target=self.backfill, args=(hello_at,), name="slack-backfill", daemon=True
-        ).start()
+        with self._lock:
+            # One backfill at a time. However many hellos come during it, they ask
+            # for one more pass. Its marks are the first one's: a later one's could
+            # sit past a message missed before it. What it may skip as read is
+            # judged by the last one: a read before that may miss what came since.
+            first = self._again[0] if self._again else hello_at
+            self._again = (first, self._clock())
+            if self._filling:
+                return
+            self._filling = True
+        threading.Thread(target=self._fill, name="slack-backfill", daemon=True).start()
+
+    def _fill(self) -> None:
+        """Run backfills one after another until no hello waits for one."""
+        while True:
+            with self._lock:
+                if self._again is None:
+                    self._filling = False
+                    return
+            # Not right after the last pass, and not before the wait Slack asked
+            # for when a 429 ended it. Hellos that come meanwhile share this pass.
+            wait = self._pass_due - self._clock()
+            if wait > 0:
+                with self._lock:
+                    queued = self._again
+                if queued is not None:
+                    self._starts(*queued, seed=False)
+                self._sleep(wait)
+            with self._lock:
+                owed, self._again = self._again, None
+                if owed is None or self._halt.is_set():
+                    self._filling = False
+                    return
+            done, crashed = False, False
+            try:
+                done = self.backfill(*owed)
+            except Exception as exc:  # noqa: BLE001 - a timeout or a TLS error ends this pass only
+                self.log("backfill_crashed", error=type(exc).__name__)
+                crashed = True
+            with self._lock:
+                if done:
+                    self._given_up.clear()
+                else:
+                    # Keep the unfinished pass's marks, even if it failed before
+                    # saving gaps; the latest hello judges what may be skipped.
+                    self._again = (owed[0], (self._again or owed)[1])
+            self._pass_due = max(self._pass_due, self._clock() + BACKFILL_REST_S)
+            if crashed:
+                # What is left runs on a new thread, for the reason _new_client gives.
+                threading.Thread(target=self._fill, name="slack-backfill", daemon=True).start()
+                return
 
     def _seed_marks(self, marks: dict[str, str]) -> None:
         """Start marks for conversations the bot is in but has none for (opt-in)."""
@@ -447,18 +693,39 @@ class SocketFeed:
 
     def _read_pages(
         self, kind: str, conv: str, oldest: str, call: Callable[..., Any], thread: str = ""
-    ) -> list[tuple[str, str]]:
+    ) -> list[tuple[str, str]] | None:
         """Take one gap, oldest first. Returns the thread parents it read that have
-        replies, so the reply sweep of the same backfill reads them too.
+        replies, so the reply sweep of the same backfill reads them too, or None
+        when the backfill must end here (Slack rate-limited it, or the feed stopped).
 
         A gap it cannot take whole is kept (:attr:`gaps`, saved with the marks), so
-        the next backfill starts it from here, whatever arrived live meanwhile."""
+        the next backfill starts it from here, whatever arrived live meanwhile. It
+        is dropped once it failed :data:`GAP_TRIES` backfills in a row, and at once
+        on an error no later read heals."""
         where = (conv, thread)
-        added, cursor, read = 0, None, 0
+        added, cursor, read, began = 0, None, 0, self._clock()
         msgs: list[dict[str, Any]] = []
+        page_waits = 0
         try:
             while True:
-                r = call(cursor)
+                wait = self._call_due - self._clock()
+                if wait > 0:
+                    self._sleep(wait)
+                if self._halt.is_set():
+                    return None
+                self._call_due = self._clock() + self.pace_s
+                self._pass["calls"] += 1
+                try:
+                    r = call(cursor)
+                except SlackApiError as exc:
+                    limited = _retry_after(exc)
+                    if limited is None or not cursor or page_waits >= PAGE_RATE_LIMIT_WAITS:
+                        raise
+                    self._pass["error_ratelimited"] += 1
+                    page_waits += 1
+                    self._call_due = max(self._call_due, self._clock() + limited)
+                    continue
+                page_waits = 0
                 msgs.extend(r.get("messages") or [])
                 read = len(msgs)
                 cursor = (r.get("response_metadata") or {}).get("next_cursor")
@@ -471,11 +738,25 @@ class SocketFeed:
                     self._keep_gap(where, oldest)
                     return []
         except SlackApiError as exc:
-            self.log(
-                "backfill_failed", kind=kind, conversation=conv, error=exc.response.get("error")
-            )
+            limited = _retry_after(exc)
+            if limited is None:
+                self._gap_failed(kind, where, oldest, str(exc.response.get("error") or "failed"))
+                return []
+            # The limit is for the method, so every later read of this pass would
+            # fail the same way: the pass ends, and the next one waits.
+            self._pass["error_ratelimited"] += 1
+            self._pass_due = self._clock() + limited
             self._keep_gap(where, oldest)
-            return []
+            return None
+        except Exception as exc:
+            # A timeout or a TLS error ends the pass, as the network may be down. It
+            # counts against this gap, and once the gap is given up the pass goes
+            # on, so one that never loads cannot hold up the gaps after it for good.
+            if self._gap_failed(kind, where, oldest, type(exc).__name__):
+                return []
+            raise
+        self._gap_fails.pop(where, None)
+        self._read_at[where] = began
         # Taken only once the whole gap is read, oldest first: the restart mark is the
         # newest row journaled, so a crash part way leaves it before what is not yet in.
         # conversations.replies always returns the thread's parent, however old; the
@@ -488,7 +769,7 @@ class SocketFeed:
                 continue  # the live subscription would not have brought it
             if got is not None and self.take(got[0], self._with_names(got[1]), via="backfill"):
                 added += 1
-        self.log("backfill", kind=kind, conversation=conv, added=added)
+        self._pass["added"] += added
         found = [
             (conv, str(m["ts"]))
             for m in msgs
@@ -544,9 +825,10 @@ class SocketFeed:
         threads = {w: threads[w] for w in self.latest_thread if w in threads}
         return marks, threads
 
-    def backfill(self, hello_at: float | None = None) -> None:
-        """Read what was said while no socket was open: each conversation and recent
-        thread seen, plus (opt-in) a start window for conversations the bot is in."""
+    def _starts(
+        self, hello_at: float | None, since: float | None, seed: bool = True
+    ) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
+        """Save the catch-up's starts before a wait or its first read."""
         with self._lock:
             if hello_at is None:
                 marks, threads = dict(self.latest), dict(self.latest_thread)
@@ -560,12 +842,28 @@ class SocketFeed:
                 key: Any = (conv, thread) if thread else conv
                 if float(start) < float(book.get(key, start)) or key not in book:
                     book[key] = start
-        if self.seed_since_s > 0:
+        if seed and self.seed_since_s > 0:
             self._seed_marks(marks)
-        # Every start is saved as a gap before the first read and cleared only once
-        # its range is journaled: a crash part way must not let live rows journaled
-        # meanwhile move the next backfill's start past what was never read.
         with self._lock:
+            for conv, thread in self._given_up:
+                if thread:
+                    threads.pop((conv, thread), None)
+                else:
+                    marks.pop(conv, None)
+            if since is not None:
+                # Left out, unless a gap is kept there: what a read begun after
+                # this hello took whole. That read has everything sent before the
+                # hello; a little after it, for Slack's clock.
+                late = since + CLOCK_SKEW_S
+                self._read_at = {w: at for w, at in self._read_at.items() if at > late}
+                for conv, thread in set(self._read_at).difference(self.gaps):
+                    if thread:
+                        threads.pop((conv, thread), None)
+                    else:
+                        marks.pop(conv, None)
+            # Every start is saved as a gap before the first read and cleared only
+            # once its range is journaled: a crash part way must not let live rows
+            # journaled meanwhile move the next backfill's start past what was never read.
             for where, start in (
                 *(((c, ""), s) for c, s in marks.items()),
                 *threads.items(),
@@ -574,29 +872,58 @@ class SocketFeed:
                 if old is None or float(start) < float(old):
                     self.gaps[where] = start
             self._save_marks()
-        parents: list[tuple[str, str]] = []
-        for conv, oldest in marks.items():
-            parents += self._read_pages(
-                "history",
-                conv,
-                oldest,
-                lambda cur, c=conv, o=oldest: self.web.conversations_history(
-                    channel=c, oldest=o, limit=200, cursor=cur
-                ),
-            )
-        # A parent posted while no socket was open is new to the thread list; its
-        # replies are read from the parent on.
-        for where in parents:
-            threads.setdefault(where, where[1])
-        for (conv, thread), oldest in reversed(list(threads.items())):
-            self._read_pages(
-                "replies",
-                conv,
-                oldest,
-                lambda cur, c=conv, t=thread, o=oldest: self.web.conversations_replies(
-                    channel=c, ts=t, oldest=o, limit=200, cursor=cur
-                ),
-                thread,
+        return marks, threads
+
+    def backfill(self, hello_at: float | None = None, since: float | None = None) -> bool:
+        """Read what was said while no socket was open: each conversation and recent
+        thread seen, plus (opt-in) a start window for conversations the bot is in.
+        False when it had to end before its last read.
+
+        *since* is the hello's time on this feed's clock: what a read begun after it
+        took whole is not read again, since nothing before the hello is missing there.
+        """
+        marks, threads = self._starts(hello_at, since)
+        self._pass = Counter()
+        began, reads = self._clock(), self.reads or self.web
+        try:
+            parents: list[tuple[str, str]] = []
+            for conv, oldest in marks.items():
+                found = self._read_pages(
+                    "history",
+                    conv,
+                    oldest,
+                    lambda cur, c=conv, o=oldest: reads.conversations_history(
+                        channel=c, oldest=o, limit=200, cursor=cur
+                    ),
+                )
+                if found is None:
+                    return False
+                parents += found
+            # A parent posted while no socket was open is new to the thread list; its
+            # replies are read from the parent on.
+            for where in parents:
+                threads.setdefault(where, where[1])
+            for (conv, thread), oldest in reversed(list(threads.items())):
+                found = self._read_pages(
+                    "replies",
+                    conv,
+                    oldest,
+                    lambda cur, c=conv, t=thread, o=oldest: reads.conversations_replies(
+                        channel=c, ts=t, oldest=o, limit=200, cursor=cur
+                    ),
+                    thread,
+                )
+                if found is None:
+                    return False
+            return True
+        finally:
+            # One line per pass, whatever it read: calls, rows added, each error by name.
+            self.log(
+                "backfill_pass",
+                conversations=len(marks),
+                threads=len(threads),
+                secs=round(self._clock() - began, 1),
+                **self._pass,
             )
 
     async def fetch(self, offset: int) -> list[dict[str, Any]]:
@@ -660,6 +987,22 @@ class SocketFeed:
         if where:
             msg["conversation_name"] = where
         return msg
+
+    def _gap_failed(self, kind: str, where: tuple[str, str], oldest: str, error: str) -> bool:
+        """One failed backfill of a gap. True when its range is now given up: the
+        saved start is dropped, so the next connect reads from the newest message held."""
+        self._pass[f"error_{error}"] += 1
+        tries = self._gap_fails.pop(where, 0) + 1
+        if error != THREAD_GONE and tries < GAP_TRIES:
+            self._gap_fails[where] = tries
+            self._keep_gap(where, oldest)
+            return False
+        self.log("backfill_dropped", kind=kind, conversation=where[0], error=error, tries=tries)
+        with self._lock:
+            self.gaps.pop(where, None)
+            self._given_up.add(where)
+            self._save_marks()
+        return True
 
     def _keep_gap(self, where: tuple[str, str], oldest: str) -> None:
         with self._lock:
@@ -732,6 +1075,12 @@ class SocketFeed:
 
     def start(self) -> None:
         self.client.connect()
+        self._opened_at = self._clock()
+        threading.Thread(target=self._watch, name="slack-reconnect", daemon=True).start()
 
     def stop(self) -> None:
-        self.client.close()
+        self._halt.set()
+        self._wake.set()
+        with self._lock:
+            client = self.client
+        client.close()
