@@ -64,13 +64,22 @@ class TestGatewayOrchestratorInit:
         assert orch._no_open is True
 
     def test_slack_disabled_without_tokens(self):
+        from kiro_crew.slack import enterprise
+
         orch = _make_orchestrator(slack_enabled=False)
         assert orch._slack_enabled is False
         assert orch.slack is None
+        # No Slack of its own: a Bot's app keeps its own workspace's records.
+        assert enterprise.runs_own_slack() is False
 
     def test_slack_enabled_with_tokens(self):
+        from kiro_crew.slack import enterprise
+
         orch = _make_orchestrator(slack_enabled=True)
         assert orch._slack_enabled is True
+        # Marked at start, before any validation or connect, so neither can leave
+        # a window where a Bot's app reads this Slack's records.
+        assert enterprise.runs_own_slack() is True
 
     def test_owner_id_stored(self):
         orch = _make_orchestrator(slack_enabled=True, owner_id="U123")
@@ -1636,3 +1645,16 @@ class TestShutdown:
             await orch._shutdown()
         assert "watchdog_stop" in order and "reap" in order
         assert "marked" not in order
+
+
+def test_a_relay_gateway_has_a_slack_of_its_own() -> None:
+    """The relay names no workspace, so a Bot's app reads none of its records."""
+    from kiro_crew.config.sections_slack import SLACK_TRANSPORT_RELAY
+    from kiro_crew.slack import enterprise
+    from kiro_crew.slack.gateway import GatewayOrchestrator
+
+    cfg = KiroCrewConfig()
+    cfg.slack.transport = SLACK_TRANSPORT_RELAY
+    with patch.object(cfg, "load_credentials", return_value={}):
+        orch = GatewayOrchestrator(cfg, test_mode=True)
+    assert orch._slack_enabled is True and enterprise.runs_own_slack() is True

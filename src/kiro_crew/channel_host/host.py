@@ -746,6 +746,24 @@ class ChannelHost:
             return False
         return bool(out.get("message_id"))
 
+    async def call_as_harness(
+        self, server: str, bot: str, tool: str, arguments: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """Call one of *server*'s Kiro Crew-only tools for *bot*, or ``None`` on failure.
+
+        With the bot's events key, the one the model never holds, so only the
+        gateway reaches these tools (a card it drew, a redraw, a private notice).
+        """
+        found = next((s for s in self.servers if s.spec.name == server), None)
+        if found is None or bot not in found.event_keys or not found.ready.is_set():
+            return None
+        try:
+            async with McpHttpClient(found.url, found.event_keys[bot]) as client:
+                return await client.call_tool(tool, arguments, timeout=60)
+        except (ChannelServerError, OSError) as exc:
+            logger.warning("channel host: %s/%s %s failed (%s)", server, bot, tool, exc)
+            return None
+
     def _cursor_store(self, server: str) -> CursorStore:
         """One store per server file, shared by its bots' shims, so its lock holds."""
         store = self._cursor_stores.get(server)

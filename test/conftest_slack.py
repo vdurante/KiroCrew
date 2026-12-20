@@ -291,6 +291,7 @@ def _enterprise_bypass(_floor_monkeypatch) -> None:
     _floor_monkeypatch.setattr("kiro_crew.slack.enterprise._allowed_team_ids", {"TTEST"})
     # No Slack connection is up until a test's own connect says so.
     _floor_monkeypatch.setattr("kiro_crew.slack.enterprise._workspace_connected", False)
+    _floor_monkeypatch.setattr("kiro_crew.slack.enterprise._workspace_tried", False)
 
 
 @per_test_guard

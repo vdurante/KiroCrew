@@ -254,8 +254,8 @@ def role_and_name(user_id: str, workspace: str, *, entry_owner: str = "") -> tup
     two words only, no line and no permission. *workspace* is the one the server
     proved the message came from. The record's ids are member ids of the built-in
     Slack's workspace, so an id from another workspace, or from one the server did
-    not prove, names nobody and no record is read. While the built-in Slack is not
-    connected, a server whose entry names the owner (*entry_owner*, a well-formed
+    not prove, names nobody and no record is read. On a gateway with no Slack of its
+    own (none while the built-in Slack reconnects), a server whose entry names the owner (*entry_owner*, a well-formed
     Slack member id the owner wrote on the Bot's card) is the owner's own Slack, so
     its proven workspace is the one the record is read against. A connected
     built-in Slack keeps its own workspace. Anyone the record does not name, and
@@ -277,16 +277,38 @@ def role_and_name(user_id: str, workspace: str, *, entry_owner: str = "") -> tup
 def _record_workspace(workspace: object, entry_owner: str) -> bool:
     """Whether the people record holds member ids of the proven *workspace*.
 
-    The built-in Slack's own workspace while it is connected; otherwise, for an entry
-    that names the owner (*entry_owner*), the workspace its server proved.
+    The built-in Slack's own workspace while it is connected; on a gateway with no
+    Slack of its own, for an entry that names the owner (*entry_owner*), the
+    workspace its server proved. While the built-in Slack reconnects the records'
+    workspace is not known, so none is.
     """
     from kiro_crew.config.sections_slack import is_slack_user_id
     from kiro_crew.slack import enterprise
 
-    expected = enterprise.validated_workspace() or (
-        workspace if is_slack_user_id(entry_owner) else ""
-    )
+    own = enterprise.validated_workspace()
+    expected: object
+    if own:
+        expected = own
+    elif enterprise.runs_own_slack():
+        expected = ""
+    else:
+        expected = workspace if is_slack_user_id(entry_owner) else ""
     return isinstance(workspace, str) and bool(workspace) and workspace == expected
+
+
+def records_hold(workspace: str, *, entry_owner: str = "") -> bool:
+    """Whether the people and permission records are the ones of *workspace*.
+
+    The workspace a channel server proved for a message (:func:`role_and_name`'s
+    rule): the built-in Slack's own while it is connected, none while it reconnects,
+    and on a gateway with no Slack of its own that of an entry that names the
+    owner. A role or a line saved from another workspace's message
+    would change records the Bot there never reads.
+    """
+    try:
+        return _record_workspace(workspace, entry_owner)
+    except Exception:  # noqa: BLE001 - a look-up that fails gives the strict side
+        return False
 
 
 def recorded_access(user_id: str, workspace: str, *, entry_owner: str = "") -> bool:

@@ -767,6 +767,8 @@ def validated_workspace() -> str:
 
 #: Whether the gateway's own Slack connection is up, as its connect path last said.
 _workspace_connected = False
+#: Whether the gateway has a Slack of its own configured (tokens or the relay).
+_workspace_tried = False
 
 
 def note_workspace_connected(connected: bool) -> None:
@@ -781,6 +783,30 @@ def note_workspace_connected(connected: bool) -> None:
     """
     global _workspace_connected
     _workspace_connected = connected is True
+
+
+def note_own_slack() -> None:
+    """Record that this gateway has a Slack of its own configured.
+
+    Said at start (and when a reconnect loads tokens) from the configuration, before
+    any channel host starts and whether or not that Slack ever validates or
+    connects; never on a gateway with no Slack of its own, so :func:`runs_own_slack`
+    stays False there.
+    """
+    global _workspace_tried
+    _workspace_tried = True
+
+
+def runs_own_slack() -> bool:
+    """Whether this gateway runs its own Slack, connected now or not.
+
+    True once its Slack is configured (:func:`note_own_slack`), so a reconnect, a
+    refused validation or a relay, when :func:`validated_workspace` answers "", is
+    still told apart from a gateway with no Slack of its own.
+    shortcut: stays True after the built-in Slack is turned off until the gateway
+    restarts, which only refuses more; clear it on that stop if a caller needs it.
+    """
+    return _workspace_tried
 
 
 def validated_self_bot_id() -> str:

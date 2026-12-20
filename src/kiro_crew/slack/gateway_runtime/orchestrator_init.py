@@ -120,6 +120,12 @@ def __init__(
     self._slack_enabled = self._slack_transport == SLACK_TRANSPORT_RELAY or bool(
         self._app_token and self._bot_token
     )
+    if self._slack_enabled:
+        from kiro_crew.slack.enterprise import note_own_slack
+
+        # Before any channel host starts, whether it ever connects: the people
+        # records then hold this Slack's ids, and no Bot app's workspace reads them.
+        note_own_slack()
     # One hoist per channel, in roster order. Each reads the credential
     # store + that channel's config section into the ``_<channel>_*``
     # attributes its ``maybe_start_*`` factory consumes. Kept as methods so

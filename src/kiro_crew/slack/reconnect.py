@@ -405,6 +405,10 @@ def _hoist(orch: GatewayOrchestrator, creds: dict[str, str]) -> None:
     orch._owner_id = creds.get(CRED_OWNER_ID, "")
     orch._allowed_users = {orch._owner_id} if orch._owner_id else set()
     orch._slack_enabled = bool(orch._app_token and orch._bot_token)
+    if orch._slack_enabled:
+        from kiro_crew.slack.enterprise import note_own_slack
+
+        note_own_slack()
     orch._slack_connect_error = ""
     # The owner-only checks read these; init_socket_mode sets them again on
     # the way to a handshake, but a declined attempt must not leave the
