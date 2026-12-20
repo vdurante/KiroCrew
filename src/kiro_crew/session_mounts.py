@@ -281,16 +281,19 @@ def recheck(workspace: SessionWorkspace, roots: Sequence[str]) -> SessionWorkspa
     """*workspace* admitted again for one turn, with its working directory pinned now.
     Blocking.
 
-    Refuses a kept *workspace* that its grant would not give now: its roots must still
-    be among *roots*, the folders the grant gives today, and the working directory must
-    still pass :func:`check_workspace`.
+    Refuses a kept *workspace* that its grant would not give now: a kept root that
+    holds its working directory must still be among *roots*, the folders the grant
+    gives today, and the working directory must still pass :func:`check_workspace`
+    against those roots alone. A kept root the grant dropped that does not hold the
+    working directory changes nothing for this conversation.
     """
     now = set(checked_roots(roots)) if roots else set()
-    if not set(workspace.roots) <= now:
+    still = [r for r in workspace.roots if r in now and _within(workspace.workdir, r)]
+    if not still:
         raise _refuse(
             "workspace_not_granted", "this grant does not give the conversation's folder now"
         )
-    return check_workspace(workspace.workdir, workspace.roots)
+    return check_workspace(workspace.workdir, still)
 
 
 # --- the registry ------------------------------------------------------------------

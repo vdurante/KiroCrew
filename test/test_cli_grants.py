@@ -1078,3 +1078,35 @@ def test_a_value_word_before_the_subcommand_is_rejected_by_the_parser(
         cli.main()
     assert exc.value.code == 2
     assert "invalid choice: '8080'" in capsys.readouterr().err
+
+
+def test_an_approval_gives_a_work_folder_only_when_named_and_asked_for() -> None:
+    row = _row(requested_workspace_roots=["/work/a"])
+
+    def args(*roots: str) -> argparse.Namespace:
+        return argparse.Namespace(
+            scope=None,
+            bot=None,
+            entitlement=None,
+            workspace_root=list(roots) or None,
+            memory=None,
+            no_chat_titles=False,
+            memory_global=False,
+        )
+
+    assert "workspace_roots" not in cli_grants._giving(row, args())
+    assert cli_grants._giving(row, args("/work/a"))["workspace_roots"] == ["/work/a"]
+    with pytest.raises(cli_grants._Refused) as refused:
+        cli_grants._giving(row, args("/work/b"))
+    assert "--workspace-root /work/b" in str(refused.value)
+    shown = "\n".join(cli_grants._described(row, NOW, cli_grants._giving(row, args())))
+    assert "/work/a   -> not given (add --workspace-root /work/a)" in shown
+
+    # A value the screen cleans is still judged by the raw value the approval sends.
+    hidden = "/work/a\u200bb"
+    row = _row(requested_workspace_roots=[hidden])
+    giving = cli_grants._giving(row, args(hidden))
+    assert giving["workspace_roots"] == [hidden]
+    shown = "\n".join(cli_grants._described(row, NOW, giving))
+    assert "/work/ab   -> given" in shown
+    assert "\u200b" not in shown

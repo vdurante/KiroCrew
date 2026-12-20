@@ -272,14 +272,15 @@ def _giving(row: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
         ("scope", "scopes", "requested_scopes"),
         ("bot", "bots", "requested_bots"),
         ("entitlement", "entitlements", "requested_entitlements"),
+        ("workspace_root", "workspace_roots", "requested_workspace_roots"),
     ):
-        chosen = list(dict.fromkeys(getattr(args, flag) or []))
+        chosen = list(dict.fromkeys(getattr(args, flag, None) or []))
         listed = row.get(asked)
         wanted: list[Any] = listed if isinstance(listed, list) else []
         extra = [value for value in chosen if value not in wanted]
         if extra:
             raise _Refused(
-                f"--{flag} {_shown(extra[0])} is not in this request; it asks for: "
+                f"--{flag.replace('_', '-')} {_shown(extra[0])} is not in this request; it asks for: "
                 + (", ".join(_names(wanted)) or "none"),
                 "not-requested",
             )
@@ -309,12 +310,17 @@ def _described(row: dict[str, Any], now: float, giving: dict[str, Any] | None) -
         "",
     ]
 
-    def given(field: str, value: str, default: bool, flag: str) -> str:
+    def given(field: str, value: Any, default: bool, flag: str) -> str:
+        # *value* is the raw value the approval body carries; only its display is cleaned.
         if giving is None:
             return ""
         chosen = giving.get(field)
         yes = default if chosen is None else value in chosen
-        return "   -> given" if yes else f"   -> not given (add --{flag} {value})"
+        return "   -> given" if yes else f"   -> not given (add --{flag} {_shown(value)})"
+
+    def asked(field: str) -> list[Any]:
+        values = row.get(field)
+        return values if isinstance(values, list) else []
 
     # What the route gives when the approval names no scope: every scope asked for
     # but bots:chat and a scope whose entitlement the approval does not give.
@@ -322,24 +328,37 @@ def _described(row: dict[str, Any], now: float, giving: dict[str, Any] | None) -
 
     entitled = set((giving or {}).get("entitlements", []))
     lines.append("  Scopes asked")
-    for scope in _names(row.get("requested_scopes")) or ["(none)"]:
+    for scope in asked("requested_scopes"):
         default = scope != _BOTS_CHAT and ENTITLED_SCOPES.get(scope, "") in ("", *entitled)
-        lines.append(f"    {scope}{given('scopes', scope, default, 'scope')}")
+        lines.append(f"    {_shown(scope)}{given('scopes', scope, default, 'scope')}")
+    if not asked("requested_scopes"):
+        lines.append("    (none)")
     lines.append("  Bots asked")
-    for bot in _names(row.get("requested_bots")) or ["(none)"]:
-        lines.append(f"    {bot}{given('bots', bot, False, 'bot') if bot != '(none)' else ''}")
-    entitlements = _names(row.get("requested_entitlements"))
-    if entitlements:
+    for bot in asked("requested_bots"):
+        lines.append(f"    {_shown(bot)}{given('bots', bot, False, 'bot')}")
+    if not asked("requested_bots"):
+        lines.append("    (none)")
+    if asked("requested_entitlements"):
         lines.append("  Entitlements asked")
-        for name in entitlements:
-            lines.append(f"    {name}{given('entitlements', name, False, 'entitlement')}")
+        for name in asked("requested_entitlements"):
+            lines.append(f"    {_shown(name)}{given('entitlements', name, False, 'entitlement')}")
+    if asked("requested_workspace_roots"):
+        lines.append("  Work folders asked   (a turn may start in one; it reaches no more)")
+        for folder in asked("requested_workspace_roots"):
+            mark = given("workspace_roots", folder, False, "workspace-root")
+            lines.append(f"    {_shown(folder)}{mark}")
     if giving is not None:
         lines.append(f"  Memory       {giving.get('memory', 'read')}   (applies with {_BOTS_CHAT})")
         titles = "hidden" if giving.get("chat_titles") is False else "shown"
         lines.append(f"  Chat titles  {titles}   (applies with the chat list scope)")
         recall = "readable" if giving.get("memory_global") is True else "not readable"
         lines.append(f"  Global memory {recall}   (applies with memory:read and memory.global)")
-    for granted in ("granted_scopes", "granted_bots", "granted_entitlements"):
+    for granted in (
+        "granted_scopes",
+        "granted_bots",
+        "granted_entitlements",
+        "granted_workspace_roots",
+    ):
         if granted in row:
             label = granted.replace("_", " ").capitalize()
             lines.append(f"  {label}: {', '.join(_names(row[granted])) or 'none'}")

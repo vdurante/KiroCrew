@@ -543,6 +543,12 @@ def register_grants_parser(sub: _Commands) -> None:
         help="Give this entitlement; repeat it (default: none)",
     )
     approve.add_argument(
+        "--workspace-root",
+        action="append",
+        metavar="PATH",
+        help="Give this work folder the app asked for; repeat it (default: none)",
+    )
+    approve.add_argument(
         "--memory-global",
         action="store_true",
         help="Let the app search your Global memory (needs memory:read and memory.global)",

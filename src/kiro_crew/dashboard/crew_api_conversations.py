@@ -978,6 +978,18 @@ def _inside_app_trees(folder: str, home: Path) -> bool:
     return False
 
 
+def _owner_workspace_roots() -> tuple[str, ...]:
+    """The machine owner's work folder: the workspace root, where the Bots' projects
+    are, when it is a real directory; else none. The owner's turn runs at the owner's
+    own tier, so the folder only says where it starts."""
+    from kiro_crew.config.loader_locations import workspace_root
+
+    try:
+        return session_mounts.checked_roots((str(workspace_root(create=False)),))
+    except (OSError, ValueError):
+        return ()
+
+
 def workspace_roots(credential: Any) -> tuple[str, ...]:
     """The folders *credential*'s grant gives a conversation to work in; ``()`` for none.
 
@@ -985,12 +997,32 @@ def workspace_roots(credential: Any) -> tuple[str, ...]:
     which the gateway makes for it: outside the Kiro Crew data home, where a Bot's
     project may live, and given to no other App. The owner approved the App; the folder
     holds only what that App puts there, so a working directory in it starts its session
-    in nothing another App or the owner keeps. No other caller has a folder yet. Blocking; makes
-    the folder when it is missing, and ``GET /v1/crew/grant`` reports it.
-    """
-    from kiro_crew.dashboard.local_authorization import KIND_INSTALLED
+    in nothing another App or the owner keeps. Blocking; makes the folder when it is
+    missing, and ``GET /v1/crew/grant`` reports it.
 
-    if credential is None or getattr(credential, "kind", "") != KIND_INSTALLED:
+    A local grant gives the folders the owner gave it on the consent decision, each
+    while it is still the real directory the owner gave (``local_authorization_roots``).
+    The machine owner (*credential* ``None``) has the workspace root, the folder that
+    holds the Bots' projects.
+    """
+    from kiro_crew.dashboard.local_authorization import (
+        KIND_INSTALLED,
+        KIND_LOCAL,
+        gateway_local_authorization,
+    )
+
+    if credential is None:
+        return _owner_workspace_roots()
+    if getattr(credential, "kind", "") == KIND_LOCAL:
+        try:
+            return gateway_local_authorization().workspace_roots(
+                str(getattr(credential, "grant_id", "") or "")
+            )
+        except (OSError, ValueError):
+            raise session_mounts.WorkspaceRefused(
+                "workspace_not_granted", "this grant's work folders cannot be read now"
+            ) from None
+    if getattr(credential, "kind", "") != KIND_INSTALLED:
         return ()
     app = str(getattr(credential, "app", "") or "")
     if not app or os.sep in app or app in (".", ".."):
