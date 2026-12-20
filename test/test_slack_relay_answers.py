@@ -41,6 +41,8 @@ class _Door:
     def __init__(self) -> None:
         self.calls: List[Dict[str, Any]] = []
         self.limited = 0
+        #: ``x-oauth-scopes`` on every answer, when set.
+        self.scopes = ""
 
     async def handle(self, request: web.Request) -> web.Response:
         raw = await request.read()
@@ -61,7 +63,10 @@ class _Door:
             return web.json_response(
                 {"ok": False, "error": "ratelimited"}, status=429, headers={"Retry-After": "0"}
             )
-        return web.json_response({"ok": True, "user_id": "U0BOT", "bot_id": "B0BOT", "ts": "1.2"})
+        return web.json_response(
+            {"ok": True, "user_id": "U0BOT", "bot_id": "B0BOT", "ts": "1.2"},
+            headers={"x-oauth-scopes": self.scopes} if self.scopes else None,
+        )
 
 
 @pytest_asyncio.fixture
@@ -145,6 +150,30 @@ async def test_what_relay_mode_turns_off_fails_here_in_slacks_shape(door, call) 
         await call(async_web_client(""))
     assert caught.value.response["error"] == RELAY_MODE_OFF
     assert door.calls == []
+
+
+@pytest.mark.asyncio
+async def test_agent_session_calls_go_out_with_their_channel_id(door) -> None:
+    _relay(door.url)
+    client = async_web_client("")
+    status = {"channel_id": "C0CHAN", "thread_ts": "1.1", "status": "processing"}
+    await client.api_call("agents.sessions.setStatus", params=status)
+    rename = {"channel_id": "C0CHAN", "thread_ts": "1.1", "title": "t"}
+    await client.api_call("agents.sessions.rename", params=rename)
+    assert [(c["method"], c["args"]) for c in door.calls] == [
+        ("agents.sessions.setStatus", status),
+        ("agents.sessions.rename", rename),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["agents.sessions.setStatus", "agents.sessions.rename"])
+@pytest.mark.parametrize("channel", [{}, {"channel_id": ""}])
+async def test_an_agent_session_call_with_no_channel_id_is_not_sent(door, method, channel) -> None:
+    _relay(door.url)
+    with pytest.raises(SlackApiError) as caught:
+        await async_web_client("").api_call(method, params={**channel, "thread_ts": "1.1"})
+    assert caught.value.response["error"] == RELAY_MODE_OFF and door.calls == []
 
 
 @pytest.mark.asyncio
@@ -259,7 +288,7 @@ def test_settings_verification_gets_a_relay_client_without_a_bot_token(door) -> 
     assert isinstance(_web_client(""), web_api._RelayAsyncWebClient)
 
 
-def _relay_event_door(monkeypatch: Any) -> tuple[Any, List[Any], Any]:
+def _relay_event_door(monkeypatch: Any, slack: Any = None) -> tuple[Any, List[Any], Any]:
     from types import SimpleNamespace
 
     from kiro_crew.relay_client.services import ServiceRequest
@@ -273,7 +302,7 @@ def _relay_event_door(monkeypatch: Any) -> tuple[Any, List[Any], Any]:
 
     monkeypatch.setattr("kiro_crew.slack.events.dispatch_envelope", dispatch_envelope)
     orch = SimpleNamespace(
-        slack=object(),
+        slack=object() if slack is None else slack,
         sessions=None,
         _handler_tasks=set(),
         _bot_token="",
@@ -303,6 +332,174 @@ async def test_the_first_relayed_event_validates_the_workspace_through_the_relay
     assert enterprise.validated_self_user_id() == "U0BOT"
     assert len(routed) == 2
     enterprise.set_validated_self_identity()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("scopes", "granted"),
+    [
+        ("chat:write,assistant:write", frozenset({"chat:write", "assistant:write"})),
+        # The relay passes no x-oauth-scopes: the scopes stay unknown.
+        ("", None),
+    ],
+)
+async def test_a_validated_workspace_reads_the_granted_scopes_once(
+    door, monkeypatch, scopes, granted
+) -> None:
+    from types import SimpleNamespace
+
+    from kiro_crew.slack import enterprise, features
+
+    features.reset_capabilities()
+    _relay(door.url, gate="C0CHAN")
+    door.scopes = scopes
+    slack = SimpleNamespace(_web=async_web_client(""))
+    slack_door, routed, request = _relay_event_door(monkeypatch, slack)
+    try:
+        assert await slack_door(request) == 200
+        # The probe is the door's own task: a restart waits on handler tasks only.
+        probes = set(slack_door._probe_tasks)
+        assert len(probes) == 1 and not probes & slack_door._orch._handler_tasks
+        await asyncio.gather(*slack_door._orch._handler_tasks, *probes)
+        assert await slack_door(request) == 200
+        await asyncio.gather(*slack_door._orch._handler_tasks)
+        # The workspace gate's auth.test, then the capability probe's; none after.
+        assert [c["method"] for c in door.calls] == ["auth.test", "auth.test"]
+        assert features.granted_scopes() == granted
+        assert len(routed) == 2 and not slack_door._probe_tasks
+    finally:
+        features.reset_capabilities()
+        enterprise.set_validated_self_identity()
+
+
+@pytest.mark.asyncio
+async def test_unknown_relay_scopes_are_retried_after_the_cadence(door, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from kiro_crew.slack import enterprise, features, relay_inbound
+
+    features.reset_capabilities()
+    clock = [0.0]
+    monkeypatch.setattr(relay_inbound, "monotonic", lambda: clock[0])
+    _relay(door.url, gate="C0CHAN")
+    slack_door, routed, request = _relay_event_door(
+        monkeypatch, SimpleNamespace(_web=async_web_client(""))
+    )
+    try:
+        assert await asyncio.wait_for(slack_door(request), timeout=5) == 200
+        await asyncio.wait_for(
+            asyncio.gather(*slack_door._orch._handler_tasks, *slack_door._probe_tasks), timeout=5
+        )
+        assert features.granted_scopes() is None
+        assert len(door.calls) == 2
+        clock[0] = 599
+        assert await asyncio.wait_for(slack_door(request), timeout=5) == 200
+        await asyncio.wait_for(asyncio.gather(*slack_door._orch._handler_tasks), timeout=5)
+        assert len(door.calls) == 2
+        door.scopes = "chat:write,assistant:write"
+        clock[0] = 600
+        assert await asyncio.wait_for(slack_door(request), timeout=5) == 200
+        await asyncio.wait_for(
+            asyncio.gather(*slack_door._orch._handler_tasks, *slack_door._probe_tasks), timeout=5
+        )
+        assert features.granted_scopes() == frozenset({"chat:write", "assistant:write"})
+        assert [c["method"] for c in door.calls] == ["auth.test"] * 3
+        clock[0] = 1200
+        assert await asyncio.wait_for(slack_door(request), timeout=5) == 200
+        await asyncio.wait_for(asyncio.gather(*slack_door._orch._handler_tasks), timeout=5)
+        assert len(door.calls) == 3 and len(routed) == 4
+    finally:
+        slack_door.close()
+        await asyncio.wait_for(
+            asyncio.gather(
+                *slack_door._orch._handler_tasks,
+                *slack_door._probe_tasks,
+                return_exceptions=True,
+            ),
+            timeout=5,
+        )
+        features.reset_capabilities()
+        enterprise.set_validated_self_identity()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", ["agent_session_title_changed", "agent_session_stopped"])
+async def test_agent_session_events_retry_pending_scopes_without_blocking_messages(
+    monkeypatch, event_type
+) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from kiro_crew.slack import features, scope_probe
+
+    features.reset_capabilities()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def probe(_client: Any) -> None:
+        started.set()
+        await asyncio.wait_for(release.wait(), timeout=30)
+        features.record_granted_scopes(frozenset({"assistant:write"}))
+
+    monkeypatch.setattr(scope_probe, "refresh_capabilities", probe)
+    slack_door, routed, request = _relay_event_door(monkeypatch, SimpleNamespace(_web=object()))
+    slack_door.workspace_ok = True
+
+    def event_request(kind: str) -> Any:
+        body = json.loads(request.body)
+        body["event"]["type"] = kind
+        return replace(request, body=json.dumps(body).encode())
+
+    try:
+        agent_request = event_request(event_type)
+        assert await asyncio.wait_for(slack_door(agent_request), timeout=30) == 503
+        await asyncio.wait_for(started.wait(), timeout=30)
+        (probe_task,) = slack_door._probe_tasks
+        assert not routed and not slack_door._orch._handler_tasks
+        assert not probe_task.done() and slack_door.last_channel == "C0CHAN"
+        assert await asyncio.wait_for(slack_door(event_request("message")), timeout=30) == 200
+        await asyncio.wait_for(asyncio.gather(*slack_door._orch._handler_tasks), timeout=30)
+        assert [args[3]["event"]["type"] for args in routed] == ["message"]
+        assert not probe_task.done() and len(slack_door._probe_tasks) == 1
+        release.set()
+        await asyncio.wait_for(probe_task, timeout=30)
+        assert await asyncio.wait_for(slack_door(agent_request), timeout=30) == 200
+        await asyncio.wait_for(asyncio.gather(*slack_door._orch._handler_tasks), timeout=30)
+        assert [args[3]["event"]["type"] for args in routed] == ["message", event_type]
+    finally:
+        release.set()
+        slack_door.close()
+        await asyncio.wait_for(
+            asyncio.gather(
+                *slack_door._orch._handler_tasks,
+                *slack_door._probe_tasks,
+                return_exceptions=True,
+            ),
+            timeout=30,
+        )
+        features.reset_capabilities()
+
+
+@pytest.mark.asyncio
+async def test_closing_the_door_cancels_a_probe_still_running(monkeypatch) -> None:
+    from kiro_crew.slack import scope_probe
+    from kiro_crew.slack.relay_inbound import close_relay_door
+
+    started = asyncio.Event()
+
+    async def hang(_client: Any) -> None:
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(scope_probe, "refresh_capabilities", hang)
+    slack_door, _routed, _request = _relay_event_door(monkeypatch, object())
+    slack_door._orch.slack = type("Slack", (), {"_web": object()})()
+    slack_door._probe_capabilities()
+    (task,) = slack_door._probe_tasks
+    await asyncio.wait_for(started.wait(), timeout=5)
+    slack_door._orch._slack_relay_door = slack_door
+    close_relay_door(slack_door._orch)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5)
 
 
 @pytest.mark.asyncio

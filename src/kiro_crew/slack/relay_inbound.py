@@ -26,6 +26,7 @@ import asyncio
 import contextlib
 import json
 import logging
+from time import monotonic
 from typing import TYPE_CHECKING, Any, Optional
 
 from kiro_crew.messaging.dispatch import admit_inbound_callback
@@ -48,6 +49,10 @@ SLACK_EVENTS_PATH = "/slack/events"
 #: The connect error when relay mode has no client to answer Slack with.
 RELAY_NO_CLIENT = "no Slack client for relay mode"
 
+#: While the granted scopes are unknown, a later event asks again after this long:
+#: at most one extra ``auth.test`` per interval while the relay passes no scopes.
+_REPROBE_SECS = 600
+
 
 def relay_door_ready(orch: Any) -> bool:
     """Whether relay mode is taking Slack events: a door, a client, a workspace not refused."""
@@ -63,15 +68,22 @@ def _kind_and_route(body: Any) -> Optional[tuple[str, str, str]]:
     """``(kind, team, channel)`` for a body the relay carries, else ``None``.
 
     The same fields the relay's delivery table reads: an event's outer
-    ``team_id`` and ``event.channel``; a click's ``team.id`` and ``channel.id``.
+    ``team_id`` and ``event.channel`` (a reaction's ``event.item.channel``, only
+    on a message: a reaction to a file names no channel); a click's ``team.id``
+    and ``channel.id``.
     """
     if not isinstance(body, dict):
         return None
     if body.get("type") == "event_callback":
         event = body.get("event")
-        team, channel = body.get("team_id"), (
-            event.get("channel") if isinstance(event, dict) else None
-        )
+        event = event if isinstance(event, dict) else {}
+        if event.get("type") == "reaction_added":
+            item = event.get("item")
+            on_message = isinstance(item, dict) and item.get("type") == "message"
+            channel = item.get("channel") if isinstance(item, dict) and on_message else None
+        else:
+            channel = event.get("channel")
+        team = body.get("team_id")
         kind = "events_api"
     elif body.get("type") == "block_actions":
         team_obj, channel_obj = body.get("team"), body.get("channel")
@@ -110,8 +122,12 @@ class SlackRelayDoor:
         #: The workspace validation's verdict once it could run; None before.
         self.workspace_ok: Optional[bool] = None
         self._validation_lock = asyncio.Lock()
+        self._probe_tasks: set[asyncio.Task[None]] = set()
+        self._last_probe_started: Optional[float] = None
 
     async def __call__(self, request: ServiceRequest) -> int:
+        from kiro_crew.slack.agent_sessions.session_events import AGENT_SESSION_EVENTS
+
         if request.method != "POST" or request.path != SLACK_EVENTS_PATH:
             return 404
         try:
@@ -136,6 +152,13 @@ class SlackRelayDoor:
             # None: the check could not run yet (the relay will have Slack send
             # the event again). False: the workspace is refused.
             return 503 if workspace is None else 403
+        if (
+            kind == "events_api"
+            and body["event"].get("type") in AGENT_SESSION_EVENTS
+            and any(not task.done() for task in self._probe_tasks)
+        ):
+            # Slack must send these events again once scope discovery settles.
+            return 503
         admitted: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
         task = asyncio.create_task(self._route(kind, body, admitted), name="slack-relay-event")
         orch._handler_tasks.add(task)
@@ -172,7 +195,43 @@ class SlackRelayDoor:
                     orch._slack_connect_error = "workspace failed enterprise validation"
                 else:
                     self.workspace_ok = True
+            if self.workspace_ok is True:
+                self._probe_capabilities()
             return self.workspace_ok
+
+    def _probe_capabilities(self) -> None:
+        """Read unknown scopes in a door-owned task, at most once per retry interval.
+
+        Start-up's probe has no bound channel in relay mode, so it runs here, as its
+        own task: the door answers within the relay's wait. Code channels are off in
+        relay mode, so their workspace probe is not asked. The scopes stay unknown
+        (and agent sessions off) while the relay does not pass ``x-oauth-scopes`` on.
+        """
+        from kiro_crew.slack import features, scope_probe
+
+        if features.granted_scopes() is not None or any(
+            not task.done() for task in self._probe_tasks
+        ):
+            return
+        now = monotonic()
+        if self._last_probe_started is not None and now - self._last_probe_started < _REPROBE_SECS:
+            return
+        web = getattr(self._orch.slack, "_web", None)
+        if web is None:
+            return
+        self._last_probe_started = now
+        # Not in the orchestrator's handler tasks: a restart waits for those, and
+        # the probe is no inbound work. The door's close cancels it.
+        task = asyncio.create_task(
+            scope_probe.refresh_capabilities(web), name="slack-relay-capabilities"
+        )
+        self._probe_tasks.add(task)
+        task.add_done_callback(self._probe_tasks.discard)
+
+    def close(self) -> None:
+        """Cancel a capability probe still running."""
+        for task in list(self._probe_tasks):
+            task.cancel()
 
     async def _route(self, kind: str, payload: dict, admitted: asyncio.Future[bool]) -> None:
         from kiro_crew.slack.events import dispatch_envelope
@@ -297,3 +356,4 @@ def close_relay_door(orch: GatewayOrchestrator) -> None:
     door = getattr(orch, "_slack_relay_door", None)
     if door is not None:
         unregister_service_handler(SLACK_SOURCE, door)
+        door.close()
