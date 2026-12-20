@@ -1,17 +1,9 @@
-"""An ended Task Runner run whose plan is edited reads planned in its workflow run too.
+"""An ended Task Runner run whose plan is edited reads paused in its workflow run too.
 
-The Projects page saves a step edit on a failed or cancelled run through
-``TaskRunner.update_plan`` ("For stopped runs (planned/failed/cancelled), use full plan
-update", ``ProjectDetailPage.tsx``). ``update_plan_tasks`` replaces the plan and moves the
-run back to ``planned``, and ``update_plan`` asks the port to publish the new plan with
-``pause=True``, the record a planned run has (``plan()`` does the same). The linked
-workflow run is still terminal, so ``WorkflowService.pause`` refuses it and the record
-keeps reading ``failed`` (or ``cancelled``) with the old error: ``workflow_status`` and the
-Workflows tab disagree with the Projects page until the run is started again.
-
-These tests drive the real ``TaskRunner`` and the real ``WorkflowService`` and read the
-workflow run's status and error after the edit. No agent runs: the failed case's single
-step is ended by a stand-in for the step executor.
+A step edit on a failed or cancelled run (``TaskRunner.update_plan``) moves the run back to
+``planned`` and publishes the new plan with ``pause=True``; the still-terminal workflow run
+refused that pause and kept reading ``failed``/``cancelled`` with the old error. These tests
+drive the real ``TaskRunner`` and ``WorkflowService``; a stand-in ends the steps.
 """
 
 from __future__ import annotations
@@ -107,9 +99,7 @@ async def test_an_edited_ended_run_reads_paused_like_a_fresh_plan(
         f"the Task Runner run reads {run.status!r} after the plan edit, but its workflow "
         f"run {run.workflow_run_id} reads {snap['status']!r} (error {snap['error']!r})"
     )
-    # One record for the run, not a second one.
     assert [r["run_id"] for r in svc.list_runs()] == [run.workflow_run_id]
-    # The new plan is the record's source.
     assert "(edited)" in (svc.result(run.workflow_run_id) or {}).get("source", "")
 
 
@@ -133,8 +123,7 @@ async def test_the_edited_run_still_starts_and_ends_on_the_same_record(
     assert snap["status"] == "finished"
     assert [r["run_id"] for r in svc.list_runs()] == [run.workflow_run_id]
     events = [e["type"] for e in svc.result(run.workflow_run_id)["events"]]
-    assert events.count("run_finished") == 1
-    assert sum(t in ("run_failed", "run_cancelled") for t in events) == 0
+    assert [t for t in events if t.startswith("run_") and t != "run_started"] == ["run_finished"]
     assert events[-1] == "run_finished"
 
 
@@ -147,9 +136,7 @@ async def test_a_fresh_plan_edit_keeps_its_paused_record(tmp_path: Path) -> None
     assert events == ["run_started", "phase_started"]
 
 
-async def test_a_paused_run_step_edit_keeps_its_paused_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_a_paused_run_step_edit_keeps_its_paused_record(tmp_path: Path) -> None:
     """``update_task`` on a paused run publishes with ``pause=False`` and keeps its record."""
     runner, svc, run = await _planned(tmp_path)
     run.status = "paused"
@@ -186,10 +173,45 @@ async def test_a_stop_after_the_edit_stops_the_run_and_not_the_edit_request(
     monkeypatch.setattr(svc.registry, "persist_async", _spy)
     await runner.update_plan(run.task_id, _steps(run, edit=" (edited)"))
     monkeypatch.setattr(svc.registry, "persist_async", persist)
-    # The edit request's own task is never bound, and the record is never running.
     assert seen and not any(bound for _status, bound in seen), seen
     assert "running" not in [status for status, _bound in seen], seen
     assert svc.registry.get(run.workflow_run_id).task is None
     assert await svc.cancel(run.workflow_run_id) is True
     assert run.status == "cancelled"
     assert svc.status(run.workflow_run_id)["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("ended", [_failed, _cancelled], ids=["failed", "cancelled"])
+async def test_the_edit_is_saved_before_its_record_reopens(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ended
+) -> None:
+    """Persist before publish: a crash after the reopen never finds the edit unsaved."""
+    runner, svc, run = await ended(tmp_path, monkeypatch)
+    saved: list[bool] = []
+    persist = svc.registry.persist_async
+
+    async def _spy(run_id: str) -> None:
+        if svc.registry.get(run_id).status == "paused":
+            saved.append("(edited)" in runner._runs_path().read_text(encoding="utf-8"))
+        await persist(run_id)
+
+    monkeypatch.setattr(svc.registry, "persist_async", _spy)
+    await runner.update_plan(run.task_id, _steps(run, edit=" (edited)"))
+    assert saved and all(saved), saved
+
+
+async def test_a_run_started_while_the_edit_saves_keeps_its_running_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, svc, run = await _failed(tmp_path, monkeypatch)
+    save, raced = runner._apersist_runs, []
+
+    async def _save_while_a_run_binds() -> None:
+        if not raced:  # a Run's _workflow_rebind lands while the edit is being saved
+            raced.append(await svc.rebind(run.workflow_run_id, asyncio.current_task()))
+        await save()
+
+    monkeypatch.setattr(runner, "_apersist_runs", _save_while_a_run_binds)
+    await runner.update_plan(run.task_id, _steps(run, edit=" (edited)"))
+    assert raced == [True]
+    assert svc.status(run.workflow_run_id)["status"] == "running"

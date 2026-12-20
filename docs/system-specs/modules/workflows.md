@@ -1652,9 +1652,9 @@ ends without resuming (a plan cancelled while it waits for approval) rebuilds it
 same way for its terminal event. Reopening a
 terminal host run first removes its trailing terminal event, so the retried attempt
 still has one terminal event at the end of a contiguous journal. A plan edit that makes an
-ended TaskRunner run planned again reopens its terminal record the same way and pauses
-it in the same step (`pause(..., reopen_task_id=...)`), so it reads `paused` with the new
-source and no driver task is ever bound to it. Host drivers keep
+ended TaskRunner run planned again reopens its terminal record the same way once `runs.json`
+holds the edit, unless a Run bound it meanwhile, and pauses it in the same step (`pause(...,
+reopen_task_id=...)`), so it reads `paused` with the new source and no driver task. Host drivers keep
 their own completion/reporting path by setting `completion_injection=false`.
 Off-loop checkpoints are serialized per run. When parallel host steps queue
 multiple snapshots behind an active write, superseded intermediate snapshots are

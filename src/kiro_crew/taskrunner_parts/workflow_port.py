@@ -222,11 +222,13 @@ async def _workflow_set_plan(
                 source_format="task-plan",
             )
         if pause and not await service.pause(run.workflow_run_id):
-            # A failed or cancelled run whose plan was replaced is planned again
-            # (``update_plan_tasks``), but its workflow run is still terminal and
-            # refuses the pause: reopen that same record paused, as a fresh plan's
-            # record is, with no driver task bound (a Stop must not reach this request).
-            await service.pause(run.workflow_run_id, reopen_task_id=run.task_id)
+            # A failed or cancelled run planned again (``update_plan_tasks``) keeps a terminal
+            # record: save the edit first, then, unless a Run bound the record meanwhile,
+            # reopen it paused with no driver task bound (a Stop must not reach this request).
+            await self._apersist_runs()
+            state = (service.status(run.workflow_run_id) or {}).get("status")
+            if state not in ("running", "paused"):
+                await service.pause(run.workflow_run_id, reopen_task_id=run.task_id)
     except Exception:
         logger.warning("TaskRunner workflow plan publication failed", exc_info=True)
 
