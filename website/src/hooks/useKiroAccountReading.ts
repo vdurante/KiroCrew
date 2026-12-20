@@ -120,6 +120,10 @@ export function useKiroAccountReading() {
   // harness and never signs kiro-cli in. The gate refuses before the handler can
   // answer `available: false`, so the state is always `failed`, never `none`.
   //
+  // `signin-required` too: beside a main on another harness, a Bot on KAS reads
+  // Crew's own sign-in, and a signed-out one leaves the capsule's "Sign in to
+  // Kiro" segment to say so (kiroUsageReadout.tsx), not a dash naming kiro-cli.
+  //
   // `config-unreadable` is deliberately NOT one of these: the config read itself
   // failed, so "not a Kiro harness" was never established.
   //
@@ -129,7 +133,7 @@ export function useKiroAccountReading() {
   // absence of an answer, so hiding it demands a SETTLED verdict: while the
   // config is unread, a dash the user can open beats silently dropping the only
   // surface that reports the failure.
-  const usageSegmentHidden = kiroUsageState === 'none' || kiroUsageState === 'api-key'
+  const usageSegmentHidden = kiroUsageState === 'none' || kiroUsageState === 'api-key' || kiroUsageState === 'signin-required'
     ? !kiroCreditSurface
     : kiroUsageState === 'failed'
       ? kirocrewCfgLoaded && !kiroCreditSurface

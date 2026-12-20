@@ -24,11 +24,12 @@ export function useKiroUsageReadout() {
   // On a harness with no balance here (settled: `pillHidden`), the Kiro sign-in
   // still serves what runs as the Kiro account, so a build that offers it says
   // when none is stored, quietly, in the balance's place. Read from Crew's own
-  // sign-in status, never from the usage read: off KAS that read goes through
-  // kiro-cli and says nothing about Crew's sign-in. A stored sign-in shows
-  // nothing here (no balance is read for it off KAS); a lapsed one is the
-  // app-level sign-in notice's to report. Signing the Crew in is the Crew's
-  // owner's, so a Shared Crew teammate is not offered it.
+  // sign-in status, never from the usage read: where nothing runs on KAS that
+  // read says nothing about Crew's sign-in. A stored sign-in shows nothing here
+  // (beside a Bot on KAS its balance is the credits segment's; with nothing on
+  // KAS no balance is read for it); a lapsed one is the app-level sign-in
+  // notice's to report. Signing the Crew in is the Crew's owner's, so a Shared
+  // Crew teammate is not offered it.
   const { notOwner } = useViewerIsNotOwner()
   const signInOffered = useKiroSignInOffered() === true && !notOwner
   const { data: kasLogin } = useQuery<KasLoginStatus>({

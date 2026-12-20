@@ -28,11 +28,13 @@ vi.mock('../pages/developer/useKiroSignInOffered', () => ({
   useKiroSignInOffered: () => offered.value,
 }))
 
-async function mount(acp_backend: string, authenticated: boolean) {
+async function mount(acp_backend: string, authenticated: boolean, botOnKas = false) {
   const { api } = await import('../api/client')
-  vi.mocked(api).kirocrewConfig.mockResolvedValue({ agent: { acp_backend } } as never)
-  // Off KAS the usage read is refused (503 before kiro-cli is ready).
-  vi.mocked(api).sessionsUsage.mockRejectedValue(new Error('kiro_prerequisite_required'))
+  vi.mocked(api).kirocrewConfig.mockResolvedValue({ agent: { acp_backend }, ...(botOnKas ? { kas_in_use: true } : {}) } as never)
+  // Off KAS the usage read is refused (503 before kiro-cli is ready). With a Bot on
+  // KAS it reads Crew's own sign-in, which says "sign in" while none is stored.
+  if (botOnKas) vi.mocked(api).sessionsUsage.mockResolvedValue({ usage: { available: false, reason: 'signin_required' } } as never)
+  else vi.mocked(api).sessionsUsage.mockRejectedValue(new Error('kiro_prerequisite_required'))
   vi.mocked(api).kasLoginStatus.mockResolvedValue({ authenticated } as never)
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   const store = createTestStore()
@@ -41,7 +43,7 @@ async function mount(acp_backend: string, authenticated: boolean) {
   }
   const view = renderHook(() => useKiroUsageReadout(), { wrapper: Wrapper })
   await waitFor(() => expect(queryClient.getQueryState(['kirocrewConfig'])?.status).toBe('success'))
-  await waitFor(() => expect(queryClient.getQueryState(['kiro-usage'])?.status).toBe('error'))
+  await waitFor(() => expect(queryClient.getQueryState(['kiro-usage'])?.status).toBe(botOnKas ? 'success' : 'error'))
   return { api, ...view }
 }
 
@@ -54,6 +56,13 @@ describe('the capsule says "Sign in to Kiro" off the Kiro harnesses', () => {
   it('shows on Claude when no Kiro sign-in is stored', async () => {
     const { result } = await mount('claude', false)
     await waitFor(() => expect(result.current.kiroSignInPrompt).toBe(true))
+    expect(result.current.usageSegmentHidden).toBe(true)
+  })
+
+  it('shows on Claude beside a Bot on KAS when no Kiro sign-in is stored, in place of the credits dash', async () => {
+    const { result } = await mount('claude', false, true)
+    await waitFor(() => expect(result.current.kiroSignInPrompt).toBe(true))
+    expect(result.current.kiroUsageState).toBe('signin-required')
     expect(result.current.usageSegmentHidden).toBe(true)
   })
 
