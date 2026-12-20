@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from typing import Any
 
 from kiro_crew.agent_sdk.backends import ACP_BACKEND_KAS
@@ -73,6 +74,22 @@ def _spawn_tier() -> str:
     )
 
 
+def _launch_signs_in_otherwise(runtime: Any) -> bool:
+    """Whether a launch now would sign the engine in otherwise than *runtime*'s did. Blocking.
+
+    The spawn's own rule, asked again outside KAS machine mode: Crew's engine signs in
+    with ``KIRO_API_KEY`` when ``api_key_sign_in_applies``, else with the stored sign-in,
+    and its launch recorded which as ``_kas_host_auth``.
+    """
+    from kiro_crew.auth.bridge import api_key_sign_in_applies
+
+    if getattr(runtime, "_kas_machine_auth", None) is not None:
+        return False
+    if getattr(runtime, "_kas_engine_bundle", None) is not True:
+        return False
+    return runtime._kas_host_auth is api_key_sign_in_applies(dict(os.environ), warn=False)
+
+
 class PoolKasRuntime:
     """One tool-less KAS process the extraction pool owns, shared by its workers.
 
@@ -81,9 +98,13 @@ class PoolKasRuntime:
     is fresh and destroyed after its call. Before one is created, a process that
     exited, whose ``agent.sandbox`` tier was tightened since it spawned
     (``sandbox_tier_tightened``), whose spawn stamp names another Kiro account
-    than the live one (``identity_stamp_mismatch``), or that its runtime reports due
-    for a recycle (``_is_stale``: age, handles or tree RSS) is retired: killed once no
-    session runs or is being opened on it, and a new one is spawned.
+    than the live one or that was handed a key since replaced
+    (``spawned_on_other_credential``: seen only where both readings carry the key,
+    beside a definitive identity store answer), that a launch now would sign in
+    otherwise (a sign-in priority switch, or the stored sign-in removed or added beside
+    the key), or that its runtime reports due for a recycle
+    (``_is_stale``: age, handles or tree RSS) is retired: killed once no session runs
+    or is being opened on it, and a new one is spawned.
     """
 
     def __init__(self) -> None:
@@ -147,16 +168,22 @@ class PoolKasRuntime:
             return ""
 
     async def _stale_reason(self, runtime: Any) -> str:
-        from kiro_crew.kiro_prerequisite import identity_stamp_mismatch
+        from kiro_crew.kiro_prerequisite import spawned_on_other_credential
         from kiro_crew.session_allocation_parts.companions import sandbox_tier_tightened
 
         if not runtime.is_alive():
             return "its process exited"
         if sandbox_tier_tightened(runtime.sandbox_mode, await asyncio.to_thread(_spawn_tier)):
             return "agent.sandbox is stricter than its spawn tier"
-        stamp = getattr(runtime, "spawn_identity", "")
-        if identity_stamp_mismatch(stamp, await self._live_identity()):
-            return "it was started under another Kiro account"
+        if spawned_on_other_credential(runtime, await self._live_identity()):
+            return "it was started under another Kiro account or a replaced key"
+        try:
+            moved = await asyncio.to_thread(_launch_signs_in_otherwise, runtime)
+        except Exception:
+            logger.debug("PoolKasRuntime: sign-in plan unreadable", exc_info=True)
+            moved = False
+        if moved:
+            return "a launch now would sign it in otherwise"
         # The background runtime's age, handle and RSS bound: a pool kept busy by a
         # long sync, or never scaled to zero, has no idle window to end it.
         try:

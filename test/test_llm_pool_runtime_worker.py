@@ -455,6 +455,61 @@ class TestTheProcessIsRetired:
         assert first.kills
 
     @pytest.mark.asyncio
+    async def test_a_replaced_key_spawns_a_new_process_for_one_handed_the_old_key(
+        self, toolless, runtimes
+    ):
+        sessions = FakeSessions()
+        sessions.identity = "store-a+key:old"
+        handed, crew_owned = PoolKasRuntime(), PoolKasRuntime()
+        for runtime, host_auth in ((handed, False), (crew_owned, True)):
+            runtime.manager = sessions
+            await runtime.get_bg_session()
+            # As the launch records it: KAS, signed in with the key unless Crew's vault answers.
+            runtimes.built[-1].acp_backend = KAS
+            runtimes.built[-1]._kas_host_auth = host_auth
+        first, kept = runtimes.built
+        sessions.identity = "store-a+key:new"
+        await handed.get_bg_session()
+        await crew_owned.get_bg_session()
+        assert len(runtimes.built) == 3, "the process handed the replaced key is replaced"
+        assert runtimes.opened[-2].runtime is runtimes.built[2]
+        assert first.kills == ["retired knowledge pool runtime drained"]
+        assert runtimes.opened[-1].runtime is kept, "a process never handed the key is kept"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "host_auth", [True, False], ids=["the-key-now-signs-in", "the-stored-sign-in-now-signs-in"]
+    )
+    async def test_a_launch_that_would_sign_in_otherwise_spawns_a_new_process(
+        self, monkeypatch, toolless, runtimes, host_auth
+    ):
+        # A priority switch changes no credential, so the spawn stamp still matches the
+        # live one; the spawn's own sign-in rule, asked again, sees it. The owner its
+        # launch recorded: the stored sign-in unless the key signs in.
+        now = {"key": not host_auth}
+        monkeypatch.setattr(
+            "kiro_crew.auth.bridge.api_key_sign_in_applies",
+            lambda environ, *, warn=True: now["key"],
+        )
+        runtime = PoolKasRuntime()
+        runtime.manager = FakeSessions()
+        await runtime.get_bg_session()
+        first = runtimes.built[0]
+        first._kas_engine_bundle, first._kas_machine_auth = True, None
+        first._kas_host_auth = host_auth
+        await runtime.get_bg_session()
+        assert len(runtimes.built) == 1, "nothing changed: the process is kept"
+        first.busy = True
+        now["key"] = not now["key"]
+        await runtime.get_bg_session()
+        assert len(runtimes.built) == 2, "a launch now signs in otherwise: a new process"
+        assert runtimes.opened[-1].runtime is runtimes.built[1]
+        assert first.alive, "its running session finishes first"
+        first.busy = False
+        await runtime.reap_retired()
+        assert first.kills == ["retired knowledge pool runtime drained"]
+
+    @pytest.mark.asyncio
     async def test_a_retired_process_a_session_runs_on_is_killed_once_drained(
         self, toolless, runtimes
     ):
