@@ -100,8 +100,8 @@ are present. The identity comes from the
 builds sign an Identity Center user in without writing those rows, so before
 telling you to turn registry mode off, doctor asks `kiro-cli whoami` for the
 account type. If whoami cannot answer either, the section says the identity is
-unknown and asks you to check with `kiro-cli whoami`, rather than assuming a
-personal account.
+unknown and asks you to check the Kiro Crew sign-in with `kirocrew kas whoami`,
+rather than assuming a personal account.
 
 Doctor reads the identity on this machine; the KAS start check reads the
 host's own answer, and that answer wins. Where KAS chats start, a chat started

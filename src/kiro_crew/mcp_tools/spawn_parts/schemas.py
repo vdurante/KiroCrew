@@ -510,11 +510,14 @@ def schemas(*, names_only: bool = False) -> list[dict[str, Any]]:
                         "description": (
                             "Optional model override for the subagent (e.g. 'deepseek-3.2', "
                             "'claude-haiku-4.5'). When set, the subagent runs on this model "
-                            "instead of the gateway default. Model ids are per backend: on "
-                            "the kiro backend list them with "
-                            "`kiro-cli chat --list-models --format json`; another backend "
-                            "(e.g. codex) accepts only ids from its own model list and "
-                            "refuses ids from kiro's catalog. Setting it can force the "
+                            "instead of the gateway default. Model ids are per backend: "
+                            "`kirocrew models --json` (run where the gateway's credentials "
+                            "are readable; a sandboxed harness may get no rows, then ask "
+                            "the owner) lists the ones the gateway's default harness "
+                            "accepts; a subagent on another harness (a chat pinned to "
+                            "one, a backend override, e.g. codex) accepts only ids from "
+                            "that harness's own model picker and refuses ids from "
+                            "kiro's catalog. Setting it can force the "
                             "dedicated-process path (~3-5s start, ~0.55 GB per subagent)."
                         ),
                     },
