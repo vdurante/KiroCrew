@@ -1644,8 +1644,14 @@ or parent. Completion delivery checks the original run record and ordinary
 recipient permissions.
 
 Host-driven runs carry `driver`, `source_format`, `task_id`, `capabilities`, and
-saved-definition provenance in every compact and full snapshot. `paused` is an
-active, durable workflow status. A restored paused host run, or a host run
+saved-definition provenance in every compact and full snapshot. A host run's
+`name` follows its driver: each TaskRunner start, resume or retry that rebinds the
+run renames the record to the project's name (`WorkflowService.set_name`, saved
+like the other fields) when the two differ, after the project's own checkpoint
+holds that name, so a background start registered
+under its spec file's stem and a rename on the Projects page both reach the
+record at the next start; the `run_started` event keeps the name the run began
+with. `paused` is an active, durable workflow status. A restored paused host run, or a host run
 demoted to failed after interruption, rebuilds its event stream at the next
 sequence number and reopens the same identity when TaskRunner resumes it. One that
 ends without resuming (a plan cancelled while it waits for approval) rebuilds it the

@@ -534,6 +534,14 @@ class WorkflowService:
         await self.registry.persist_async(run_id)
         return True
 
+    async def set_name(self, run_id: str, name: str) -> bool:
+        """Rename a host run to the name its driver now shows for it."""
+        if (handle := self.registry.get(run_id)) is None:
+            return False
+        handle.name = name
+        await self.registry.persist_async(run_id)
+        return True
+
     async def step(
         self,
         run_id: str,
