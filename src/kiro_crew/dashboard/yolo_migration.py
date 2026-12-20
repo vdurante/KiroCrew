@@ -8,8 +8,9 @@ back as the new YOLO. Instead:
 
 1. ``kept_yolo`` records the move here (:func:`mark`) and restores no grant;
 2. once the chats are back (:func:`apply_pending`), All chats is set to Trust
-   (``dashboard.default_approval_mode``) and every open chat with no pick of its
-   own takes Trust, as a press of the All chats pill would;
+   (``dashboard.default_approval_mode``) and every open chat the owner drives
+   with no pick of its own takes Trust (no press asked for it, so a chat's own
+   pick keeps its mode);
 3. the dashboard shows a one-time banner (:func:`notice_pending`) until the owner
    closes it (:func:`dismiss`). It says the old YOLO is now Trust on all chats,
    that Trust still shows cards (held rules, irreversible cloud commands, sub-agent
@@ -263,7 +264,8 @@ async def apply_pending(state: Any) -> bool:
                 async with _all_chats_lock(state):
                     if not await asyncio.to_thread(pending):
                         return False  # a press before the move cancelled it (:func:`cancel`)
-                    plan = await all_chats_plan(state)
+                    # No press asked for it: a chat's own pick keeps its mode.
+                    plan = await all_chats_plan(state, own_picks=False)
 
                     def _no_off_since_start() -> bool:
                         return safety_override()._off_epoch == 0

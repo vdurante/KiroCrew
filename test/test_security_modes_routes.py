@@ -127,6 +127,56 @@ class TestAllChats:
         assert isinstance(route.applied[0][2], list)
 
     @pytest.mark.asyncio
+    async def test_off_saves_all_chats_off_and_changes_no_chat(
+        self, route: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import kiro_crew.sel as sel_module
+        from kiro_crew.dashboard import yolo_migration
+
+        cancelled: list[bool] = []
+        monkeypatch.setattr(yolo_migration, "cancel", lambda: cancelled.append(True) or True)
+        # Off needs no mode the policy permits: it widens nothing.
+        monkeypatch.setattr(approval_mode_policy, "session_mode_permitted", lambda _m: False)
+        a = _slot(SESSION)
+        state = SimpleNamespace(_slots={a.key: a})
+        resp = await mode_scope.api_all_chats_mode(_Req(state, {"mode": "off", "slot": a.key}))
+        assert resp.status == 200 and _body(resp) == {"ok": True, "mode": "off", "applied": 0}
+        assert route.defaults == ["off"]
+        assert route.applied == []
+        assert cancelled == [True]
+        audit = sel_module.sel().log_api_access.call_args.kwargs
+        assert audit["operation"] == "all_chats_mode:off" and audit["outcome"] == "disabled"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode", ["off", "trust"])
+    async def test_a_failed_save_leaves_the_old_yolo_move_owed(
+        self, route: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, mode: str
+    ) -> None:
+        from kiro_crew.dashboard import yolo_migration
+
+        cancelled: list[bool] = []
+        monkeypatch.setattr(yolo_migration, "cancel", lambda: cancelled.append(True) or True)
+
+        async def _broken(_mode):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(mode_scope, "_write_default", _broken)
+        resp = await mode_scope.api_all_chats_mode(_Req(SimpleNamespace(_slots={}), {"mode": mode}))
+        assert resp.status == 500 and _body(resp)["code"] == "all_chats_write_failed"
+        assert cancelled == []
+
+    @pytest.mark.asyncio
+    async def test_off_is_locked_while_yolo_is_on_for_the_gateway(
+        self, route: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(chat_yolo, "scope", lambda: chat_yolo.SCOPE_GATEWAY)
+        resp = await mode_scope.api_all_chats_mode(
+            _Req(SimpleNamespace(_slots={}), {"mode": "off"})
+        )
+        assert resp.status == 409 and _body(resp)["code"] == "gateway_yolo_on"
+        assert route.defaults == []
+
+    @pytest.mark.asyncio
     async def test_an_unknown_mode_is_refused(self, route: SimpleNamespace) -> None:
         state = SimpleNamespace(_slots={})
         resp = await mode_scope.api_all_chats_mode(_Req(state, {"mode": "yolo"}))

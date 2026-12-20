@@ -380,7 +380,7 @@ describe('ApprovalModePicker — All chats pills and the YOLO scope', () => {
     for (const k of ['normal', 'trust_reads', 'approve_for_me', 'trust']) {
       expect(screen.getByTestId(`approval-mode-all-chats-${k}`)).toHaveTextContent('All chats')
     }
-    expect(screen.getByTestId('approval-mode-all-chats-trust')).toHaveAttribute('aria-label', 'Trust is on all chats')
+    expect(screen.getByTestId('approval-mode-all-chats-trust')).toHaveAttribute('aria-label', 'Trust is on all chats. Press to turn All chats off')
     expect(screen.getByTestId('approval-mode-all-chats-trust').querySelector('svg')).not.toBeNull()
     expect(screen.getByTestId('approval-mode-all-chats-normal')).toHaveAttribute('aria-label', 'Use Normal on all chats')
     expect(screen.getByTestId('approval-mode-all-chats-normal').querySelector('svg')).toBeNull()
@@ -393,6 +393,62 @@ describe('ApprovalModePicker — All chats pills and the YOLO scope', () => {
     fireEvent.click(screen.getByTestId('approval-mode-all-chats-trust'))
     expect(api.chatAllChatsMode).toHaveBeenCalledWith('trust', 'dashboard:1')
     expect(api.chatMode).not.toHaveBeenCalled()
+  })
+
+  it('pressing the filled pill turns All chats off', async () => {
+    vi.mocked(api.dashboardConfig).mockResolvedValue({ default_approval_mode: 'trust' } as never)
+    renderScoped()
+    await ownerAnswered()
+    await waitFor(() => expect(queryClient.getQueryData(['dashboardConfig'])).toEqual({ default_approval_mode: 'trust' }))
+    open('Normal')
+    fireEvent.click(screen.getByTestId('approval-mode-all-chats-trust'))
+    expect(api.chatAllChatsMode).toHaveBeenCalledWith('off', 'dashboard:1')
+    expect(api.chatMode).not.toHaveBeenCalled()
+  })
+
+  it('fills no pill while All chats is off, Normal included', async () => {
+    vi.mocked(api.dashboardConfig).mockResolvedValue({ default_approval_mode: 'off' } as never)
+    renderScoped({ approveForMe: false })
+    await ownerAnswered()
+    await waitFor(() => expect(queryClient.getQueryData(['dashboardConfig'])).toEqual({ default_approval_mode: 'off' }))
+    open('Normal')
+    for (const k of ['normal', 'trust_reads', 'approve_for_me', 'trust']) {
+      expect(screen.getByTestId(`approval-mode-all-chats-${k}`).querySelector('svg')).toBeNull()
+    }
+    expect(screen.getByTestId('approval-mode-all-chats-normal')).toHaveAttribute('aria-label', 'Use Normal on all chats')
+    fireEvent.click(screen.getByTestId('approval-mode-all-chats-normal'))
+    expect(api.chatAllChatsMode).toHaveBeenCalledWith('normal', 'dashboard:1')
+  })
+
+  it('offers Turn All chats off where the All chats mode has no row in this chat', async () => {
+    vi.mocked(api.dashboardConfig).mockResolvedValue({ default_approval_mode: 'approve_for_me' } as never)
+    renderScoped()
+    await ownerAnswered()
+    await waitFor(() => expect(queryClient.getQueryData(['dashboardConfig'])).toEqual({ default_approval_mode: 'approve_for_me' }))
+    open('Normal')
+    expect(screen.queryByTestId('approval-mode-all-chats-approve_for_me')).toBeNull()
+    fireEvent.click(screen.getByTestId('approval-mode-all-chats-off'))
+    expect(api.chatAllChatsMode).toHaveBeenCalledWith('off', 'dashboard:1')
+  })
+
+  it('keeps the lit pill while policy blocks its mode, so All chats can still turn off', async () => {
+    vi.mocked(api.dashboardConfig).mockResolvedValue({ default_approval_mode: 'trust' } as never)
+    renderScoped({ mode: 'trust', status: { disabled_approval_modes: ['trust'] } })
+    await ownerAnswered()
+    await waitFor(() => expect(queryClient.getQueryData(['dashboardConfig'])).toEqual({ default_approval_mode: 'trust' }))
+    open('Trust')
+    expect(screen.queryByTestId('approval-mode-all-chats-off')).toBeNull()
+    fireEvent.click(screen.getByTestId('approval-mode-all-chats-trust'))
+    expect(api.chatAllChatsMode).toHaveBeenCalledWith('off', 'dashboard:1')
+  })
+
+  it('shows no Turn All chats off item while All chats is off', async () => {
+    vi.mocked(api.dashboardConfig).mockResolvedValue({ default_approval_mode: 'off' } as never)
+    renderScoped()
+    await ownerAnswered()
+    await waitFor(() => expect(queryClient.getQueryData(['dashboardConfig'])).toEqual({ default_approval_mode: 'off' }))
+    open('Normal')
+    expect(screen.queryByTestId('approval-mode-all-chats-off')).toBeNull()
   })
 
   it('a refused pill press re-opens the menu and says so', async () => {

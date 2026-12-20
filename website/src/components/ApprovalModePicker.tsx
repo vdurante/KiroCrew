@@ -211,8 +211,11 @@ function ModeRow({ segment, selected, blocked, locked = false, onSelect }: {
  *  arrow-key roving and focus return.
  *
  *  A row sets this chat's mode. The row's All chats pill (the owner's, local
- *  chats only) sets the mode for every chat with no pick of its own and for new
- *  chats (`dashboard.default_approval_mode`); the pill of that mode is filled.
+ *  chats only) sets the mode for every open chat the owner drives, a mode
+ *  picked in a chat included, and for new chats (`dashboard.default_approval_mode`);
+ *  the pill of that mode is filled. Pressing the filled pill turns All chats
+ *  off (`"off"`): new chats open on Normal, open chats keep their mode, and no
+ *  pill is filled.
  *
  *  YOLO is set in Settings > Security. Per chat, a red YOLO row under a
  *  separator turns it on for this chat (Settings already asked the YOLO
@@ -455,12 +458,12 @@ function ApprovalModePickerBody({ mode, slotKey, compact, openSignal, nudge, onN
     onOpenChange(false)
   }
 
-  // The All chats pill: this mode for every chat with no pick of its own, for
-  // new chats, and for this chat.
+  // The All chats pill: this mode for every open chat and for new chats. The
+  // filled pill turns All chats off instead.
   const pressAllChats = (m: 'normal' | 'trust_reads' | 'approve_for_me' | 'trust') => {
     setPolicyRefused('')
     setPickFailed('')
-    api.chatAllChatsMode(m, slotKey).then(() => {
+    api.chatAllChatsMode(m === allChatsMode ? 'off' : m, slotKey).then(() => {
       void dashboardQueryClient.invalidateQueries({ queryKey: ['dashboardConfig'] })
       if (approveForMe !== undefined) void queryClient?.invalidateQueries({ queryKey: ['slot-selection-capabilities', slotKey] })
     }, (e: unknown) => {
@@ -547,7 +550,8 @@ function ApprovalModePickerBody({ mode, slotKey, compact, openSignal, nudge, onN
                 pick(s.key)
               }}
             />
-            {ownerControls && !blocked && !gatewayLocked && s.key !== 'yolo' && (
+            {/* The lit pill stays while policy blocks its mode: it is how All chats turns off. */}
+            {ownerControls && (!blocked || allChats) && !gatewayLocked && s.key !== 'yolo' && (
               <DropdownMenuItem
                 data-testid={`approval-mode-all-chats-${s.key}`}
                 aria-label={allChats
@@ -570,6 +574,16 @@ function ApprovalModePickerBody({ mode, slotKey, compact, openSignal, nudge, onN
           <div className="px-2 py-1.5 text-[11px] text-muted" data-testid="approval-mode-afm-unavailable">
             {i18nT('components.approvalModePicker.all_chats_afm_unavailable')}
           </div>
+        )}
+        {/* The All chats mode has no row here, so no lit pill: All chats still turns off. */}
+        {ownerControls && !gatewayLocked && allChatsMode !== undefined && allChatsMode !== 'off'
+          && APPROVAL_SEGMENTS.some(s => s.key === allChatsMode) && !isModeVisible(allChatsMode) && (
+          <DropdownMenuItem
+            data-testid="approval-mode-all-chats-off"
+            onSelect={() => pressAllChats(allChatsMode as 'normal' | 'trust_reads' | 'approve_for_me' | 'trust')}
+          >
+            <span className="text-[12px] text-accent">{i18nT('components.approvalModePicker.all_chats_turn_off')}</span>
+          </DropdownMenuItem>
         )}
         {chatYoloOffered && (
           <>

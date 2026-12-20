@@ -9,7 +9,6 @@ from aiohttp import web
 
 if TYPE_CHECKING:
     from kiro_crew.dashboard.handlers.files import (
-        DEFAULT_APPROVAL_MODES,
         LINK_PATTERN_PATTERN_MAX_LEN,
         LINK_PATTERN_URL_MAX_LEN,
         LINK_PATTERNS_MAX,
@@ -279,15 +278,17 @@ async def api_dashboard_config(request: web.Request) -> web.Response:
                     },
                     status=403,
                 )
+            from kiro_crew.config.sections_dashboard import ALL_CHATS_VALUES
+
             val = body["default_approval_mode"]
-            if not isinstance(val, str) or val not in DEFAULT_APPROVAL_MODES:
+            if not isinstance(val, str) or val not in ALL_CHATS_VALUES:
                 _sel().log_tool_invocation(
                     session_key="dashboard", tool_name="dashboard_config_write", outcome="failure"
                 )
                 return web.json_response(
                     {
-                        "error": "default_approval_mode must be 'normal', 'trust_reads', "
-                        "'approve_for_me' or 'trust'",
+                        "error": "default_approval_mode must be 'off', 'normal', "
+                        "'trust_reads', 'approve_for_me' or 'trust'",
                         "code": "invalid_default_approval_mode",
                     },
                     status=400,
